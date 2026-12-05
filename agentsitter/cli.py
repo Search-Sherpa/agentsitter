@@ -280,7 +280,7 @@ def cmd_hook(args):
     if args.hook_kind == "agent":
         try:
             cfg = config.load(os.environ)
-            return hooks.agent_hook(sys.stdin.read(), cfg, os.environ)
+            return hooks.agent_hook(sys.stdin.buffer.read().decode("utf-8"), cfg, os.environ)
         except Exception as exc:  # fail closed: any error blocks the tool call
             print(f"agentsitter: hook error ({exc}); blocking.", file=sys.stderr)
             return 2

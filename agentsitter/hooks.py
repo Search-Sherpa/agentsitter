@@ -23,7 +23,10 @@ MARKER = "agentsitter hook"
 MARKERS = (MARKER, "agent-babysitter hook")
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
 SHELL_TOOLS = {"Bash", "PowerShell"}
-EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+PATCH_TOOL = "apply_patch"
+EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit", PATCH_TOOL}
+PATCH_FILE_HEADER = re.compile(r"\*\*\* (Add|Delete|Update) File: (.+)")
+PATCH_MOVE_HEADER = "*** Move to: "
 ENV_TEMPLATES = {"example", "sample", "template", "dist"}
 
 
@@ -249,6 +252,30 @@ def _protected(path, cfg, env):
     return lanes._is_under(path, config.state_root(env), strict=False)
 
 
+def _patch_targets(command):
+    """Extract Codex patch paths, leaving hunk validation to apply_patch itself."""
+    if not isinstance(command, str):
+        return []
+    lines = command.strip().split("\n")
+    if lines[0].rstrip("\r") in ("<<EOF", "<<'EOF'", '<<"EOF"') and lines[-1].endswith("EOF"):
+        lines = lines[1:-1]
+    if len(lines) < 3 or lines[0].strip() != "*** Begin Patch" or lines[-1].strip() != "*** End Patch":
+        return []
+
+    targets, updating = [], False
+    for raw in lines[1:-1]:
+        # In an update hunk a leading space denotes context, even before a marker.
+        line = raw.rstrip() if updating else raw.strip()
+        header = PATCH_FILE_HEADER.fullmatch(line)
+        if header:
+            operation, path = header.groups()
+            targets.append(path)
+            updating = operation == "Update"
+        elif updating and line.startswith(PATCH_MOVE_HEADER):
+            targets.append(line[len(PATCH_MOVE_HEADER):])
+    return targets
+
+
 def agent_hook(stdin_text, cfg, env):
     from . import enforce
 
@@ -280,19 +307,28 @@ def agent_hook(stdin_text, cfg, env):
             print(f"agentsitter: {outcome.message}", file=sys.stderr)
             return 2
         if tool in EDIT_TOOLS:
-            targets = [tool_input[key] for key in ("file_path", "notebook_path") if key in tool_input]
+            if tool == PATCH_TOOL:
+                targets = _patch_targets(tool_input.get("command"))
+            else:
+                targets = [tool_input[key] for key in ("file_path", "notebook_path") if key in tool_input]
             if not targets or not all(isinstance(target, str) and target for target in targets):
                 # An edit we cannot place is not known to be harmless.
                 print(f"agentsitter: {tool} tool call without a file path; blocking.", file=sys.stderr)
                 return 2
-            # Every path the call names is judged: which one the tool writes is the tool's business.
-            paths = [os.path.normpath(os.path.join(cwd, os.path.expanduser(target))).replace("\\", "/")
-                     for target in targets]
-            guarded = [path for path in paths if protected(path, cfg, env)]
+            if tool != PATCH_TOOL:
+                targets = [os.path.expanduser(target) for target in targets]
+            joined = [os.path.join(cwd, target) for target in targets]
+            paths = [os.path.normpath(raw).replace("\\", "/") for raw in joined]
+            # normpath collapses "link/.." as text, but POSIX follows the link first, so
+            # also judge where the unnormalized path really resolves.
+            guarded = [path for path, raw in zip(paths, joined)
+                       if protected(path, cfg, env) or protected(os.path.realpath(raw), cfg, env)]
             if not guarded:
                 return 0
             path = guarded[0]
             action = {"kind": "edit", "tool": tool, "path": path, "input_sha256": gate.detail_digest(tool_input)}
+            if tool == PATCH_TOOL:
+                action["cwd"] = os.path.realpath(cwd).replace("\\", "/")
             outcome = enforce.approval_outcome(st, action, cfg, env, True, 3, f"{tool} of {path}",
                                                detail=tool_input)
             if outcome.code == codes.OK:
@@ -305,7 +341,7 @@ def agent_hook(stdin_text, cfg, env):
         if payload.get("stop_hook_active"):
             return 0
         outcome = enforce.checkpoint(cwd, cfg, env, st)
-        if outcome.code == codes.CONSULT_REQUIRED:
+        if outcome.code in (codes.CONSULT_REQUIRED, codes.BUDGET_EXHAUSTED):
             print(f"agentsitter: {outcome.message}", file=sys.stderr)
             return 2
         return 0

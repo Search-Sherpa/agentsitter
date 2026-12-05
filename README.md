@@ -140,12 +140,14 @@ of them are lane 3 by design when an agent tries them.
    so neither a file in the work tree, a `PYTHON*` variable nor a start-up file
    in site-packages can stand in for the standard library or for this package.
 
-6. Add the agent hook to your agent harness. Any harness that speaks the
-   JSON-on-stdin hook protocol works (exit 0 allows, exit 2 blocks and shows
-   stderr to the agent); Claude Code is one. Merge
-   `examples/agent-hook-settings.json` into the harness settings. It runs
-   `agentsitter hook agent` before every `Bash`, `PowerShell`, `Write`, `Edit`,
-   `MultiEdit` and `NotebookEdit` tool call, and when the agent stops.
+6. Add the agent hook to your harness. Merge `examples/agent-hook-settings.json`
+   into Claude Code's settings or a trusted Codex project's `.codex/hooks.json`.
+   In Codex, review and trust the hook in `/hooks`. The example runs
+   `agentsitter hook agent` for shell calls, Claude Code file-edit tools,
+   Codex `apply_patch` calls, and `Stop`. A Codex patch checks each file header
+   and both sides of a move. At `Stop`, an uncovered change set asks the agent
+   to consult, or to report the blocker if the consult budget is exhausted.
+   The continuation can then finish without another `Stop` prompt.
 
 7. Give the agent `skill/SKILL.md`, which tells it how to behave under these lanes.
 
@@ -204,7 +206,7 @@ What an approval is bound to depends on the kind of action:
 | Commit | The repository, the staged tree, the parent commit, and the other parents when a merge is being concluded |
 | Push | The repository, the remote and the exact ref updates |
 | Rebase | The repository, the upstream and the branch (by name and by the commit each names now) and the current HEAD. A rebase with any option (`--onto`, `-i`, ...) is approved as a command as well, because git tells the hook only the upstream and the branch |
-| Edit of a protected file | The tool, the path and the full edit. `agentsitter approve` prints the edit itself, and refuses to sign if the request no longer carries it |
+| Edit of a protected file | The tool, the path and the full edit. For a Codex patch, this also includes its working directory. `agentsitter approve` prints the edit itself, and refuses to sign if the request no longer carries it |
 | Any other command | The command text and the directory it runs in, nothing more. `npm publish` approved in a directory publishes whatever that directory holds when it runs, within the approval's lifetime |
 
 Staging different content after a commit approval needs a new approval.
@@ -329,7 +331,7 @@ working tree all day. Unknown top-level keys are an error.
 | `changeset.sensitive_paths` | migrations, schema, CI workflows, Docker, Terraform, auth and payments code, dependency manifests | Regular expressions; a change set touching a match is lane 2. |
 | `rules.extra` | `[]` | Your own rules. Each needs an `id`, a `lane` of 2 or 3 and a regular expression `pattern`. Optional: `unless` (a pattern that cancels the match), `category`, and `seat` for lane 2. |
 | `rules.disable` | `[]` | Rule ids to turn off, including built-in ones and `delete-outside-scratch`, `protected-path` and `governance-code`. |
-| `protected_paths` | the Claude Code settings files (`.claude/settings.json`, `.claude/settings.local.json`) | Regular expressions, matched against paths with forward slashes. A match is lane 3 to edit or to name in a shell command. Add the settings file of your own harness, since removing the hook from it turns the harness hook off. The config, the trust anchor, the state directory, git hooks and this package's own files are always protected. |
+| `protected_paths` | Claude Code's `.claude/settings.json` and `.claude/settings.local.json` and Codex's `.codex/hooks.json` and `.codex/config.toml` | Regular expressions, matched against paths with forward slashes. A match is lane 3 to edit or to name in a shell command. Include your own hook and configuration paths when overriding this list. The config, the trust anchor, the state directory, git hooks and this package's own files are always protected. |
 | `bash` | `null` | Path to a POSIX bash for the wrappers when `AGENTSITTER_BASH` is not set. |
 
 Environment variables are listed in `.env.example`.
