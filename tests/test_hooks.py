@@ -4,6 +4,8 @@ import io
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -114,6 +116,68 @@ class AgentHookTest(Base):
     def test_writing_an_env_template_is_allowed(self):
         done = self.pre_tool("Write", file_path=str(self.repo / ".env.example"), content="TOKEN=\n")
         self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_codex_patch_to_a_protected_file_requires_approval_for_the_exact_patch(self):
+        patch = (f"*** Begin Patch\n*** Add File: {(self.repo / '.env').as_posix()}\n+FIXTURE=one\n"
+                 "*** Add File: note.txt\n+text\n*** End Patch\n")
+        done = self.pre_tool("apply_patch", command=patch)
+        self.assertEqual(done.returncode, BLOCK, done.stderr)
+        request_id = APPROVE_RE.search(done.stderr).group(1)
+        request = gate.load_request(self.state, request_id)
+        self.assertEqual(request["detail"], {"command": patch})
+        gate.sign(self.state, request_id, self.key, self.cfg)
+
+        changed = self.pre_tool("apply_patch", command=patch.replace("one", "two"))
+        self.assertEqual(changed.returncode, BLOCK, changed.stderr)
+        self.assertNotIn(request_id, changed.stderr)
+        subdir = self.repo / "subdir"
+        subdir.mkdir()
+        moved = self.hook({"cwd": str(subdir), "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                           "tool_input": {"command": patch}})
+        self.assertEqual(moved.returncode, BLOCK, moved.stderr)
+        self.assertNotIn(request_id, moved.stderr)
+        self.assertEqual(self.pre_tool("apply_patch", command=patch).returncode, 0)
+        self.assertEqual(self.pre_tool("apply_patch", command=patch).returncode, BLOCK)
+
+    def test_codex_patch_checks_all_hunks_and_both_sides_of_a_move(self):
+        for hunk, protected_path in (
+            ("*** Delete File: .env\n", ".env"),
+            ("*** Update File: .env\n*** Move to: old.txt\n@@\n-old\n+new\n", ".env"),
+            ("*** Update File: old.txt\n*** Move to: .codex/hooks.json\n@@\n-old\n+new\n", ".codex/hooks.json"),
+            ("*** Update File: .codex/config.toml\n@@\n-old\n+new\n", ".codex/config.toml"),
+        ):
+            with self.subTest(hunk=hunk):
+                patch = "*** Begin Patch\n*** Add File: ordinary file.txt\n+text\n" + hunk + "*** End Patch\n"
+                done = self.pre_tool("apply_patch", command=patch)
+                self.assertEqual(done.returncode, BLOCK, done.stderr)
+                self.assertIn(protected_path, done.stderr)
+
+    def test_codex_patch_to_ordinary_source_allows_header_like_context(self):
+        patch = ("*** Begin Patch\r\n*** Update File: ordinary file.txt\r\n@@\r\n"
+                 " *** Delete File: .env\r\n+example\r\n*** End Patch\r\n")
+        done = self.pre_tool("apply_patch", command=patch)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(gate.pending(self.state), [])
+
+    def test_codex_patch_without_usable_targets_fails_closed(self):
+        for command in (None, 42, "hello", "*** Begin Patch\n*** Add File: \n*** End Patch\n"):
+            with self.subTest(command=command):
+                done = self.pre_tool("apply_patch", command=command)
+                self.assertEqual(done.returncode, BLOCK, done.stderr)
+        self.assertEqual(gate.pending(self.state), [])
+
+    def test_codex_hook_reads_utf8_paths_under_a_different_console_encoding(self):
+        path = "réservé/settings.json"
+        env = helpers.base_env(self.tmp, config={"protected_paths": [re.escape(path)]})
+        env["PYTHONIOENCODING"] = "cp1252"
+        patch = f"*** Begin Patch\n*** Add File: {path}\n+{{}}\n*** End Patch\n"
+        payload = {"cwd": str(self.repo), "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                   "tool_input": {"command": patch}}
+        done = subprocess.run([sys.executable, "-m", "agentsitter", "hook", "agent"], env=env, cwd=self.repo,
+                              input=json.dumps(payload, ensure_ascii=False).encode("utf-8"), capture_output=True)
+        stderr = done.stderr.decode("utf-8")
+        self.assertEqual(done.returncode, BLOCK, stderr)
+        self.assertIn(path, stderr)
 
     def test_editing_a_git_hook_is_blocked(self):
         done = self.pre_tool("Edit", file_path=str(self.repo / ".git" / "hooks" / "pre-commit"),
@@ -237,6 +301,18 @@ class AgentHookTest(Base):
         done = self.stop()
         self.assertEqual(done.returncode, BLOCK, done.stderr)
         self.assertIn("agentsitter consult --decision changeset:", done.stderr)
+
+    def test_stopping_with_an_exhausted_budget_reports_the_blocker_once(self):
+        self.add_files(4)
+        for call in range(self.cfg["budget"]["per_window"]):
+            self.state.append("consults", {"decision": f"previous-{call}", "status": "verdict"})
+        self.assertEqual(self.cli("checkpoint").returncode, codes.BUDGET_EXHAUSTED)
+
+        done = self.stop()
+        self.assertEqual(done.returncode, BLOCK, done.stderr)
+        self.assertIn("consult budget for this window is used up", done.stderr)
+        self.assertIn("report your progress", done.stderr)
+        self.assertEqual(self.stop(active=True).returncode, 0)
 
     def test_a_stop_that_is_already_continuing_is_not_blocked_again(self):
         self.add_files(4)

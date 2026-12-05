@@ -87,9 +87,8 @@ DEFAULTS = {
     "rules": {"extra": [], "disable": []},
     # Regular expressions for paths (with forward slashes) that are lane 3 to edit
     # or to name in a shell command, on top of the config, the trust anchor, the
-    # state, git hooks and this package. The default is the harness settings file
-    # that installs the agent hook; add your own harness's file if it differs.
-    "protected_paths": [r"\.claude/settings(?:\.local)?\.json"],
+    # state, git hooks and this package. Add your harness's settings paths if they differ.
+    "protected_paths": [r"\.claude/settings(?:\.local)?\.json", r"\.codex/(?:hooks\.json|config\.toml)$"],
     # Path to a POSIX bash for the advisor wrappers (found automatically if null).
     "bash": None,
 }
