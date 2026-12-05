@@ -279,6 +279,24 @@ class AgentHookTest(Base):
         done = self.pre_tool("Write", file_path=str(link / "hooks" / "pre-commit"), content="exit 0\n")
         self.assertEqual(done.returncode, BLOCK, done.stderr)
 
+    @unittest.skipIf(os.name == "nt", "Windows resolves '..' before following links, as the hook does")
+    def test_a_dot_dot_after_a_linked_folder_is_judged_where_the_filesystem_goes(self):
+        # POSIX follows "link" before applying "..", so link/../policy.json lands in secure/, not the repo.
+        secure = self.tmp / "secure"
+        (secure / "sub").mkdir(parents=True)
+        (secure / "policy.json").write_text("{}\n")
+        link = self.repo / "link"
+        try:
+            os.symlink(secure / "sub", link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("this account cannot create symbolic links")
+        self.env = helpers.base_env(self.tmp, config={"protected_paths": [r"/secure/policy\.json$"]})
+        written = self.pre_tool("Write", file_path="link/../policy.json", content="{}\n")
+        self.assertEqual(written.returncode, BLOCK, written.stderr)
+        patch = "*** Begin Patch\n*** Update File: link/../policy.json\n@@\n-{}\n+{\"x\": 1}\n*** End Patch\n"
+        patched = self.pre_tool("apply_patch", command=patch)
+        self.assertEqual(patched.returncode, BLOCK, patched.stderr)
+
     def test_a_config_of_the_wrong_shape_is_a_clear_error_and_blocks(self):
         self.env = helpers.base_env(self.tmp, config={"budget": None, "family_markers": None})
         status = self.cli("status")
