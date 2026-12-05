@@ -317,8 +317,12 @@ def agent_hook(stdin_text, cfg, env):
                 return 2
             if tool != PATCH_TOOL:
                 targets = [os.path.expanduser(target) for target in targets]
-            paths = [os.path.normpath(os.path.join(cwd, target)).replace("\\", "/") for target in targets]
-            guarded = [path for path in paths if protected(path, cfg, env)]
+            joined = [os.path.join(cwd, target) for target in targets]
+            paths = [os.path.normpath(raw).replace("\\", "/") for raw in joined]
+            # normpath collapses "link/.." as text, but POSIX follows the link first, so
+            # also judge where the unnormalized path really resolves.
+            guarded = [path for path, raw in zip(paths, joined)
+                       if protected(path, cfg, env) or protected(os.path.realpath(raw), cfg, env)]
             if not guarded:
                 return 0
             path = guarded[0]
