@@ -1,6 +1,6 @@
 # Agentsitter
 
-> **Alpha (0.2.0).** This is an early release. The automated tests pass on
+> **Alpha (0.2.1).** This is an early release. The automated tests pass on
 > Linux, macOS and Windows in CI. A real approval at a terminal, with a
 > passphrase-protected key, has been checked by hand on Windows 11 only, with
 > release 0.1.0 (named agent-babysitter; 0.2.0 renames it). It
