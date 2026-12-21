@@ -13,6 +13,12 @@
     "per_decision": 2,
     "per_window": 6
   },
+  "git": {
+    "autonomous_feature_branch": false,
+    "protected_branches": ["main", "master"],
+    "allowed_remotes": ["origin"],
+    "max_file_bytes": 5242880
+  },
   "advisors": {
     "gemini": {
       "model": "gemini-REPLACE-WITH-YOUR-MODEL"

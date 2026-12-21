@@ -4,6 +4,52 @@ All notable changes to this project are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/). While the version is below 1.0,
 any release may change behaviour.
 
+## Unreleased
+
+Opt-in autonomy for feature-branch git, off by default.
+
+- New `git` config section: `autonomous_feature_branch` (default `false`),
+  `protected_branches`, `allowed_remotes` and `max_file_bytes`. A wrong shape is
+  a config error.
+- With it on, the `pre-commit` and `pre-push` git hooks let a commit on a
+  feature branch and a non-force push of a feature branch to an allowed remote
+  through without a signed approval. Protected branches (and the default branch
+  named by `origin/HEAD`), tags, deletions, history rewrites, unlisted remotes
+  and raw URLs, a detached `HEAD` and a merge in progress all fall back to the
+  signed approval. `pre-merge-commit` and `pre-rebase` are never waived.
+- Before a push is waived, the pushed commits are scanned with the standard
+  library only: file size, sensitive file names and common secret patterns,
+  across every commit of the range rather than only the tip. Any git or scan
+  error blocks the push.
+- The `git-commit` and `git-push` shell rules are not loosened: an amend, `--no-verify`, an
+  option before the git subcommand, a changed directory or an environment assignment is still
+  lane 3.
+- `agentsitter status` reports the setting and warns when its hooks are not installed.
+- While the setting is on, and only then, git command lines are judged by an allowlist: reading,
+  local file and index work, creating and switching branches, `fetch`, plain
+  `commit` and plain `push <allowed remote> <branch>` are routine or left to the hooks, and every
+  other git form is lane 3. So are git options before the subcommand, a line the shell rewrites
+  before git sees it (`$`, a backtick, `{a,b}`, a backslash escape), git run through another
+  program, a wildcard that could expand into an option, and any other command that names or
+  writes the git directory's state (`HEAD`, `MERGE_HEAD`, refs, config) or writes over a path
+  named `.git`. Git named by a path (`/usr/bin/git`) is judged like plain `git`. `pull` is lane 3, since it can fast-forward a
+  protected local branch. Messages and the audit ledger hide URL credentials. With the setting off
+  none of this applies.
+- For a new branch the push scan excludes only commits the destination holds now, asked of the
+  destination itself with `git ls-remote`, so a stale or forged remote-tracking ref hides nothing.
+  A push that `push.recurseSubmodules` or `submodule.recurse` would extend to submodules needs an
+  approval. A refused push target is never repeated in messages, since it may be a URL carrying
+  a credential.
+- The push checks read the repository with replace objects and the graft file switched off, refuse
+  a shallow repository, and read every ref name strictly as UTF-8. The `pre-push` hook reads its
+  input as UTF-8 bytes, so a non-ASCII branch name is matched the same way on every platform.
+- Fixes that apply with the setting off too: a git global option whose value holds a quote or a
+  space or a backslash escape (`git -c k="a b" push`), or `--attr-source`, no longer hides the subcommand from the
+  rules; `git send-pack` and `git http-push` are lane 3; the check that decides whether a commit
+  or push is left to the git hook now reads every word after the subcommand, so
+  `git commit -m -- --amend` and `-m -- -nm1` can no longer hide an amend or `--no-verify`;
+  `git-hook-bypass` sees `-n` inside a flag cluster that contains a digit.
+
 ## 0.2.1 (alpha)
 
 Codex support for the agent hook, and a security fix for every edit tool.

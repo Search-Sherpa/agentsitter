@@ -1,0 +1,323 @@
+"""Checks on the commits a push would publish. Standard library only.
+
+The git hooks run this under `python -I -S`, so nothing here may import a
+third-party module. The scan reads the pushed commits themselves, not the work
+tree and not only the tip: a secret added in an early commit and removed in a
+later one is still published, and is still found.
+
+Every failure is an exception (`ScanError`). Callers treat it as "not safe":
+a git command that errors or times out never counts as a clean scan. Findings
+name a label, a path and a short commit id, and never repeat the matched text.
+"""
+
+import math
+import os
+import re
+import subprocess
+import time
+
+GIT_TIMEOUT = 60        # seconds for any one git command
+SCAN_SECONDS = 240      # seconds for everything one hook run does
+BATCH_BYTES = 32 * 1024 * 1024  # blob bytes read in one `git cat-file --batch`
+ENV_TEMPLATES = {"example", "sample", "template", "dist"}
+SENSITIVE_NAMES = {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "allowed_signers", "master_token.json"}
+HEX_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+# What git sends is the real history and the real objects. `git replace` and an
+# info/grafts file change what the repository shows its own commands, not what a push
+# transfers, so every check reads the repository with both switched off.
+GIT_ENV = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
+           # `ls-remote` must never wait on a password prompt; a credential helper still works.
+           "GIT_TERMINAL_PROMPT": "0"}
+
+
+class ScanError(Exception):
+    """A git step or the scan itself failed. The push is not known to be safe."""
+
+
+def is_zero(sha):
+    return bool(sha) and set(sha) == {"0"}
+
+
+class Git:
+    """Plain git with the hook's inherited environment, under one overall deadline."""
+
+    def __init__(self, seconds=None):
+        self.deadline = time.monotonic() + (SCAN_SECONDS if seconds is None else seconds)
+
+    def check_time(self):
+        if self.deadline - time.monotonic() <= 0:
+            raise ScanError("the checks ran out of time")
+
+    def run(self, args, stdin=b"", ok=(0,)):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise ScanError("the checks ran out of time")
+        try:
+            done = subprocess.run(["git", "--no-optional-locks", *args], input=stdin,
+                                  capture_output=True, timeout=min(GIT_TIMEOUT, remaining),
+                                  env=dict(os.environ, **GIT_ENV))
+        except subprocess.TimeoutExpired:
+            raise ScanError(f"git {args[0]} timed out") from None
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ScanError(f"git {args[0]} could not run ({exc.__class__.__name__})") from None
+        if done.returncode not in ok:
+            raise ScanError(f"git {args[0]} failed (exit {done.returncode})")
+        return done
+
+
+# ---- what is being published ------------------------------------------------------
+
+def destination_commits(git, url):
+    """Commits the push destination holds now, as far as this repository has them.
+
+    Asked of the destination itself (`git ls-remote` on the URL git is pushing to),
+    because local remote-tracking refs can be stale, forged, or belong to another
+    URL. A ref whose object is missing here cannot be used to exclude anything.
+    """
+    if not url:
+        raise ScanError("git did not name the URL it is pushing to")
+    out = git.run(["ls-remote", "--", url]).stdout.decode("ascii", "replace")
+    held = set()
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2 or not HEX_ID.match(parts[0]):
+            raise ScanError("git ls-remote printed a line that cannot be read")
+        held.add(parts[0])
+    if not held:
+        return []
+    ordered = sorted(held)
+    lines = git.run(["cat-file", "--batch-check"],
+                    stdin=("\n".join(ordered) + "\n").encode("ascii")).stdout.decode("ascii", "replace").splitlines()
+    if len(lines) != len(ordered):
+        raise ScanError("git cat-file answered for a different set of objects")
+    present = []
+    for sha, line in zip(ordered, lines):
+        parts = line.split()
+        if parts == [sha, "missing"]:
+            continue  # not here, so it cannot exclude anything
+        if len(parts) != 3 or parts[0] != sha:
+            raise ScanError(f"object {sha[:12]} could not be read")
+        if parts[1] in ("commit", "tag"):
+            present.append(sha)
+    return present
+
+
+def pushed_commits(git, local_sha, remote_sha, url):
+    """Commits the push adds, oldest first.
+
+    An update of a branch the remote has is `<remote>..<local>` (git read the remote
+    commit from the destination itself). A new branch is everything not reachable
+    from a commit the destination already holds.
+    """
+    if is_zero(remote_sha):
+        stdin = "\n".join([local_sha] + ["^" + sha for sha in destination_commits(git, url)]) + "\n"
+    else:
+        stdin = f"{local_sha}\n^{remote_sha}\n"
+    listed = git.run(["rev-list", "--reverse", "--stdin"],
+                     stdin=stdin.encode("ascii")).stdout.decode("ascii", "replace").split()
+    for sha in listed:
+        if not HEX_ID.match(sha):
+            raise ScanError("git rev-list printed something that is not a commit id")
+    return listed
+
+
+def changed_files(git, commit):
+    """(path, blob id) for every file the commit adds or changes.
+
+    A merge is judged by its combined diff: only what differs from every parent.
+    The rest of a merge's content came from commits that are in the range
+    themselves, or from commits the remote already has.
+    """
+    out = git.run(["diff-tree", "-r", "-z", "-c", "--root", "--no-commit-id", "--no-renames",
+                   "--raw", commit]).stdout
+    tokens = out.split(b"\0")
+    found, i = [], 0
+    while i < len(tokens):
+        head = tokens[i]
+        if not head:
+            i += 1
+            continue
+        if not head.startswith(b":") or i + 1 >= len(tokens):
+            raise ScanError("git diff-tree printed output that cannot be read")
+        path = tokens[i + 1].decode("utf-8", "replace")
+        if not path:
+            raise ScanError("git diff-tree printed a record without a path")
+        i += 2
+        parents = len(head) - len(head.lstrip(b":"))
+        fields = head.lstrip(b":").split(b" ")
+        if len(fields) != 2 * (parents + 1) + 1:
+            raise ScanError("git diff-tree printed a record that cannot be read")
+        mode, blob = fields[parents], fields[2 * parents + 1].decode("ascii", "replace")
+        if mode in (b"000000", b"160000") or is_zero(blob):
+            continue  # a deletion, or a submodule pointer that names no blob here
+        if not HEX_ID.match(blob):
+            raise ScanError("git diff-tree printed an object id that cannot be read")
+        found.append((path, blob))
+    return found
+
+
+# ---- the checks ------------------------------------------------------------------
+
+def sensitive_name(path):
+    """A label when the file name alone marks the file as a secret, else None."""
+    name = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name == ".env" or (name.startswith(".env.") and name[5:] not in ENV_TEMPLATES):
+        return "environment file"
+    if name.endswith(".pem") or name.endswith(".key"):
+        return "key or certificate file"
+    if name in SENSITIVE_NAMES:
+        return "credential file"
+    return None
+
+
+SECRET_PATTERNS = [
+    ("private key block", re.compile(rb"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")),
+    ("GitHub token", re.compile(
+        rb"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})")),
+    ("AWS access key id", re.compile(
+        rb"(?<![A-Za-z0-9])(?:AKIA|ASIA|AGPA|AIDA|AROA|ANPA|ANVA|AIPA)[A-Z0-9]{16}(?![A-Za-z0-9])")),
+    ("Anthropic API key", re.compile(rb"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{20,}")),
+    # A real key carries a digit; the digit is checked after the match, not with a
+    # look-ahead that would be retried at every `sk-`.
+    ("OpenAI API key", re.compile(rb"(?<![A-Za-z0-9])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"), re.compile(rb"[0-9]")),
+    ("Google API key", re.compile(rb"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])")),
+    ("Google OAuth token or client secret", re.compile(
+        rb"(?<![A-Za-z0-9])(?:ya29\.[0-9A-Za-z_-]{30,}|GOCSPX-[0-9A-Za-z_-]{20,})")),
+    ("Stripe live key", re.compile(rb"(?<![A-Za-z0-9])[sr]k_live_[0-9A-Za-z]{16,}")),
+    ("Slack token", re.compile(rb"(?<![A-Za-z0-9])xox[abeoprs]-[0-9A-Za-z-]{10,}")),
+    ("Slack webhook URL", re.compile(
+        rb"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]{16,}")),
+    ("npm token", re.compile(rb"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9])")),
+]
+
+# `name = value` where the name says it is a secret. Two steps keep it linear: find
+# the keyword (a fixed word, cheap at every position), then match what follows it at
+# that one place with bounded repeats. Scanning for the name's start first would
+# retry up to 33 characters at every position of a hostile file.
+KEYWORD = re.compile(
+    rb"(?i)secret|token|passw(?:or)?d|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key"
+    rb"|credential|auth[_-]?key")
+AFTER_KEYWORD = re.compile(
+    rb"[A-Za-z0-9_.-]{0,16}[\"']?\s{0,4}(?::=|=>|[:=])\s{0,4}[\"']?([A-Za-z0-9+/=_~.-]{20,128})")
+PLACEHOLDER_STARTS = ("your", "example", "changeme", "change_me", "change-me", "placeholder", "dummy",
+                      "replace", "sample", "redacted", "insert", "todo", "fixme")
+MIN_ENTROPY = 3.5
+IDENTIFIER = re.compile(r"^[a-z]+(?:[_.-][a-z0-9]+){2,}$")
+
+
+def entropy(text):
+    """Shannon entropy of a string, in bits per character."""
+    counts = {}
+    for char in text:
+        counts[char] = counts.get(char, 0) + 1
+    size = len(text)
+    return -sum(n / size * math.log2(n / size) for n in counts.values())
+
+
+def high_entropy_value(raw):
+    """True for a value that looks like a generated secret rather than a word or a placeholder."""
+    text = raw.decode("ascii", "replace")
+    low = text.lower().lstrip("_.-~/+=")
+    if low.startswith(PLACEHOLDER_STARTS) or "xxxx" in low:
+        return False
+    if not (any(c.isdigit() for c in text) and any(c.isalpha() for c in text)):
+        return False
+    if len(set(text)) < 8:
+        return False
+    if IDENTIFIER.match(text):
+        return False  # snake_case or kebab-case words, not a generated token
+    return entropy(text) >= MIN_ENTROPY
+
+
+def content_findings(data):
+    """Labels of the secret patterns found in one blob's bytes."""
+    labels = []
+    for label, pattern, *check in SECRET_PATTERNS:
+        if any(not check or check[0].search(found.group()) for found in pattern.finditer(data)):
+            labels.append(label)
+    if not labels:
+        for word in KEYWORD.finditer(data):
+            found = AFTER_KEYWORD.match(data, word.end())
+            if found and high_entropy_value(found.group(1)):
+                labels.append("high-entropy value assigned to a secret-like name")
+                break
+    return labels
+
+
+def blob_sizes(git, blobs):
+    """{blob id: size}. Anything that is not a readable blob is an error, not a skip."""
+    if not blobs:
+        return {}
+    out = git.run(["cat-file", "--batch-check"], stdin=("\n".join(blobs) + "\n").encode("ascii")).stdout
+    lines = out.decode("ascii", "replace").splitlines()
+    if len(lines) != len(blobs):
+        raise ScanError("git cat-file answered for a different set of objects")
+    sizes = {}
+    for blob, line in zip(blobs, lines):
+        parts = line.split()
+        if len(parts) != 3 or parts[0] != blob or parts[1] != "blob" or not parts[2].isdigit():
+            raise ScanError(f"object {blob[:12]} is not a readable blob")
+        sizes[blob] = int(parts[2])
+    return sizes
+
+
+def read_blobs(git, blobs, sizes):
+    """Yield (blob id, bytes), reading in bounded batches."""
+    batch, total = [], 0
+    for blob in blobs + [None]:
+        if blob is not None:
+            batch.append(blob)
+            total += sizes[blob]
+            if total < BATCH_BYTES:
+                continue
+        if batch:
+            out = git.run(["cat-file", "--batch"], stdin=("\n".join(batch) + "\n").encode("ascii")).stdout
+            at = 0
+            for expected in batch:
+                end = out.find(b"\n", at)
+                header = out[at:end].split(b" ") if end >= 0 else []
+                if len(header) != 3 or header[0].decode("ascii", "replace") != expected \
+                        or header[1] != b"blob" or header[2] != str(sizes[expected]).encode("ascii"):
+                    raise ScanError(f"git cat-file did not return blob {expected[:12]}")
+                at, size = end + 1, sizes[expected]
+                if at + size + 1 > len(out) or out[at + size:at + size + 1] != b"\n":
+                    raise ScanError(f"git cat-file returned a truncated blob {expected[:12]}")
+                yield expected, out[at:at + size]
+                at += size + 1
+            if at != len(out):
+                raise ScanError("git cat-file returned more than was asked for")
+        batch, total = [], 0
+
+
+def scan_push(git, local_sha, remote_sha, max_file_bytes, url):
+    """Findings for the commits one ref update would publish. Empty means clean.
+
+    Raises ScanError when the range cannot be read completely.
+    """
+    findings, files = [], []
+    for commit in pushed_commits(git, local_sha, remote_sha, url):
+        for path, blob in changed_files(git, commit):
+            files.append((path, blob, commit))
+    for path, blob, commit in files:
+        label = sensitive_name(path)
+        if label:
+            findings.append(f"{label}: {path} (commit {commit[:12]})")
+    first = {}
+    for path, blob, commit in files:
+        first.setdefault(blob, (path, commit))
+    blobs = sorted(first)
+    sizes = blob_sizes(git, blobs)
+    small = []
+    for blob in blobs:
+        path, commit = first[blob]
+        if sizes[blob] > max_file_bytes:
+            findings.append(f"file over {max_file_bytes} bytes ({sizes[blob]}): {path} (commit {commit[:12]})")
+        else:
+            small.append(blob)
+    for blob, data in read_blobs(git, small, sizes):
+        git.check_time()  # content scanning is not a git call, so it checks the clock itself
+        path, commit = first[blob]
+        for label in content_findings(data):
+            findings.append(f"{label}: {path} (commit {commit[:12]})")
+    git.check_time()  # the last blob may have taken the scan past its deadline
+    return findings

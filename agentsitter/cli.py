@@ -253,6 +253,36 @@ def cmd_install_hooks(args):
     return codes.OK
 
 
+def _autonomy_status(cfg, root):
+    """The status lines for git.autonomous_feature_branch, with a warning when it cannot act."""
+    settings = cfg["git"]
+    if not settings["autonomous_feature_branch"]:
+        return ["autonomous feature-branch git: off (every commit and push is lane 3)"]
+    lines = ["autonomous feature-branch git: ON for commits and non-force pushes of feature branches",
+             f"  protected branches: {', '.join(settings['protected_branches'])}",
+             f"  allowed remotes: {', '.join(settings['allowed_remotes'])}; "
+             f"largest file in a push: {settings['max_file_bytes']} bytes"]
+    what = {"pre-commit": "commits", "pre-push": "pushes"}
+    for name in hooks.AUTONOMOUS_HOOKS:
+        if not hooks.installed(root, name):
+            lines.append(f"  WARNING: the {name} hook is not installed in this repository, so autonomous "
+                         f"{what[name]} do not apply here. Run `agentsitter install-hooks`.")
+    unset = []
+    for remote in settings["allowed_remotes"]:
+        try:
+            probe = subprocess.run(["git", "-C", str(root), "symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD"],
+                                   capture_output=True, text=True, timeout=30)
+            found = probe.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            found = False
+        if not found:
+            unset.append(remote)
+    if unset:
+        lines.append(f"  note: {', '.join(unset)}/HEAD is not set, so that remote's default branch is "
+                     "protected only if it is listed above. List it, or run `git remote set-head <remote> -a`.")
+    return lines
+
+
 def cmd_status(args):
     cfg = config.load(os.environ)
     st = _state()
@@ -270,6 +300,8 @@ def cmd_status(args):
     old = [name for name in hooks.HOOK_NAMES if hooks.stale(root, name)]
     if old:
         print(f"git hooks to reinstall (written by another interpreter or release): {', '.join(old)}")
+    for line in _autonomy_status(cfg, root):
+        print(line)
     anchor = config.allowed_signers_path(cfg, os.environ)
     print(f"trust anchor: {anchor.as_posix()} ({'present' if anchor.is_file() else 'missing'})")
     print(f"pending requests: {len(gate.pending(st))}")
@@ -285,7 +317,9 @@ def cmd_hook(args):
             print(f"agentsitter: hook error ({exc}); blocking.", file=sys.stderr)
             return 2
     cfg = config.load(os.environ)
-    stdin_text = sys.stdin.read() if args.name == "pre-push" else ""
+    # Bytes, decoded as UTF-8: under `python -I -S` the console code page would otherwise
+    # decide how a non-ASCII branch name reads, and a mis-decoded name matches no protection.
+    stdin_text = sys.stdin.buffer.read().decode("utf-8", "replace") if args.name == "pre-push" else ""
     return hooks.git_hook(args.name, args.args, stdin_text, cfg, os.environ)
 
 
