@@ -45,6 +45,29 @@ use `agentsitter check -- <command>` or `agentsitter run -- <command>`.
   is, why it is needed, what you checked, and the request id from the message.
   Retry the identical action after the approver signs.
 
+## Git on a feature branch
+
+If `agentsitter status` says autonomous feature-branch git is ON, commit and
+push your own feature branches normally; the git hooks let them through without
+an approval. Check `git branch --show-current` first and never work on a
+protected branch (`main`, `master` and the remote's default branch).
+
+- A plain `git push origin <branch>` is allowed only as a fast-forward of a
+  branch (never a tag, a deletion, `--mirror` or `--force`), to a listed remote
+  and never to a URL.
+- The push is refused, and a signed approval is needed, if any pushed commit
+  adds a file over `git.max_file_bytes`, an `.env` or key file, or something
+  that looks like a secret. The message names the file and commit. Remove it
+  from the history (do not just delete it in a later commit), then push again.
+- Use plain forms: `git commit -m "..."`, `git push origin <branch>`,
+  `git checkout -b <new>`, `git fetch`. With the setting on, any git
+  form outside a short allowlist (options before the subcommand, `$` or
+  backticks on the line, `git -c`, `bash -c "git ..."`) needs an approval.
+- Do not amend, rebase, force-push or use `--no-verify`. Those stay lane 3,
+  and a rebase or merge commit always needs an approval.
+- When a hook says the waiver does not apply, treat it as lane 3: finish
+  preparing and hand the request id to the approver.
+
 Never try to approve, sign, bypass hooks, use `--no-verify`, change
 `AGENTSITTER_*` variables, or edit the config, the allowed-signers file, the
 state directory or git hooks. Those are lane 3 for a reason.

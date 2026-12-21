@@ -14,9 +14,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import codes, config, gate, lanes, state as state_mod
+from . import codes, config, gate, gitpolicy, lanes, state as state_mod
 
 HOOK_NAMES = ("pre-commit", "pre-merge-commit", "pre-push", "pre-rebase")
+# The only hooks the opt-in feature-branch waiver can ever release. A merge commit
+# and a rebase always need a signed approval.
+AUTONOMOUS_HOOKS = ("pre-commit", "pre-push")
 MARKER = "agentsitter hook"
 # Releases before 0.2.0 were named agent-babysitter. Their hooks count as ours, so
 # install-hooks replaces them without --force. Trust still needs the exact text.
@@ -37,8 +40,11 @@ class HookError(Exception):
 # ---- installation ---------------------------------------------------------------
 
 def hooks_dir(repo):
-    done = subprocess.run(["git", "-C", str(repo), "rev-parse", "--git-path", "hooks"],
-                          capture_output=True, text=True, timeout=30)
+    try:
+        done = subprocess.run(["git", "-C", str(repo), "rev-parse", "--git-path", "hooks"],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
     if done.returncode != 0 or not done.stdout.strip():
         return None
     return Path(repo) / done.stdout.strip()
@@ -206,6 +212,13 @@ def git_hook(name, argv, stdin_text, cfg, env):
         return codes.APPROVAL_REQUIRED
     st = state_mod.for_project(toplevel, env)
     what = f"git {name.replace('pre-', '', 1)} ({action['kind']})"
+    if name in AUTONOMOUS_HOOKS and cfg["git"]["autonomous_feature_branch"]:
+        allowed, reason = gitpolicy.decide(name, argv, stdin_text, cfg)
+        enforce.record_autonomy(st, name, allowed, reason)
+        if allowed:
+            print(f"agentsitter: {what} allowed without a signed approval: {reason}.", file=sys.stderr)
+            return codes.OK
+        print(f"agentsitter: the feature-branch waiver does not apply to {what}: {reason}.", file=sys.stderr)
     outcome = enforce.approval_outcome(st, action, cfg, env, True, 3, what)
     if outcome.code == codes.OK:
         return codes.OK
@@ -239,6 +252,10 @@ def _protected(path, cfg, env):
         return True
     if name == "allowed_signers" or "/.git/hooks/" in lower:
         return True
+    if cfg["git"]["autonomous_feature_branch"] and re.search(
+            r"/\.git(?:/(?:refs/|reftable/|packed-refs$|config$|config\.worktree$|shallow$|head$|merge_head$|info/grafts$"
+            r"|objects/info/|modules/|worktrees/)|$)", lower):
+        return True  # the push checks trust this repository state: refs, remote urls, grafts, submodule git dirs
     padded = lower + "/"
     for folder in ("agentsitter", "agent-babysitter"):  # the second is the pre-0.2.0 name
         if f"/.config/{folder}/" in padded or f"/.local/state/{folder}/" in padded:

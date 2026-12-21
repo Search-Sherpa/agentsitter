@@ -41,6 +41,14 @@ def _slash(path):
     return os.path.realpath(str(path)).replace("\\", "/")
 
 
+USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^/\s@'\x22]+@", re.IGNORECASE)
+
+
+def redact(text):
+    """The text with any URL credential (`scheme://user:secret@host`) hidden. For display and logs only."""
+    return USERINFO.sub(r"\1***@", text)
+
+
 def command_action(command, cwd):
     return {"kind": "command", "command": RUN_PREFIX.sub("", command.strip(), count=1).strip(),
             "cwd": _slash(cwd)}
@@ -63,6 +71,14 @@ def approval_outcome(state, action, cfg, env, consume, lane, what, detail=None):
                f"`agentsitter approve {request_id}` in their own terminal, then retry the identical "
                "action. An advisor's opinion never substitutes for this approval.")
     return Outcome(code, lane, status, message, request_id=request_id)
+
+
+def record_autonomy(state, hook, allowed, reason):
+    """Log one branch-aware git decision. The reason names checks, never secret text."""
+    state.append("audit", {"git_hook": hook, "lane": 3,
+                           "status": "autonomous-feature-branch" if allowed else "autonomy-declined",
+                           "code": codes.OK if allowed else codes.APPROVAL_REQUIRED,
+                           "reason": reason[:500]})
 
 
 def consult_outcome(state, cfg, decision, seat, lane, what):
@@ -144,7 +160,7 @@ def _git_words(segment):
     return words if words and lanes._word(words[0]) == "git" else None
 
 
-def _git_hook_covers(match, command, cwd, chdir):
+def _git_hook_covers(match, command, cwd, chdir, strict=False):
     """Our installed git hook will gate this match only if every part of the command
     line is git itself, git acts on cwd's repository, and it runs in the environment
     we were started in."""
@@ -158,12 +174,26 @@ def _git_hook_covers(match, command, cwd, chdir):
     words = _git_words(match.segment)
     if words is None:
         return False
+    raw = match.segment
+    if strict and (
+            # A backslash before a quote is an escape to POSIX shells and a literal to PowerShell,
+            # and a shell expands `${x}`, a backtick, `$'..'` and `{a,b}` before git sees any
+            # word, so which words git receives is not known from the text.
+            re.search(r"\\[\"']|\$|`|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}", raw)
+            # The same flags, found in the text itself, wherever the words were split. This also
+            # refuses a message that merely contains such a word; an approval covers it.
+            or re.search(r"(?<![\w-])--no-v", raw)
+            or (match.rule_id == "git-commit"
+                and re.search(r"(?<![\w-])(?:--am|-[A-Za-z0-9]*n[A-Za-z0-9]*(?![\w-]))", raw))):
+        return False
     args = words[1:]
     if not args or args[0].startswith("-"):
         # An option before the subcommand (-C, -c, --git-dir, --work-tree, --config-env,
         # --namespace, ...) can move git to another repository or change which hooks run.
         return False
-    options = args[1:args.index("--")] if "--" in args else args[1:]
+    # Every word after the subcommand counts, including those after a "--": `-m` can take
+    # "--" as its message, which leaves `--amend` or `-nm1` after it still live options.
+    options = args[1:]
     if match.rule_id == "git-rebase" and any(arg.startswith("-") for arg in options):
         # The pre-rebase hook is told only the upstream and the branch. --onto (which git
         # also accepts abbreviated) and every other option are outside what it can bind.
@@ -185,13 +215,13 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     chdir = _changes_directory(command)
     live, deferred_to_git = [], False
     for match in result.matches:
-        if match.lane == 3 and match.git_hook and _git_hook_covers(match, command, cwd, chdir):
+        if match.lane == 3 and match.git_hook and _git_hook_covers(match, command, cwd, chdir, cfg["git"]["autonomous_feature_branch"]):
             deferred_to_git = True
             continue
         live.append(match)
 
     action = command_action(command, cwd)
-    shown = f"`{action['command']}`"
+    shown = f"`{redact(action['command'])}`"
     if mode == "hook" and any(m.lane == 3 for m in live) and RUN_PREFIX.match(command):
         # Approving here and again inside `agentsitter run` would spend the approval
         # twice, so the hook sends the agent to the unwrapped command instead.
@@ -205,11 +235,16 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
         seat = next(m.seat for m in live if m.lane == 2) or "code"
         outcome = consult_outcome(state, cfg, gate.action_digest(action), seat, result.lane, shown)
     elif deferred_to_git:
-        outcome = Outcome(codes.OK, result.lane, "deferred-to-git-hook",
-                          f"{shown}: our git hook will require an approval bound to the exact content.")
+        if cfg["git"]["autonomous_feature_branch"]:
+            note = ("our git hook will decide: a feature-branch commit, or a non-force push of a feature "
+                    "branch to an allowed remote with a clean secret and size scan, goes through; anything "
+                    "else needs an approval bound to the exact content.")
+        else:
+            note = "our git hook will require an approval bound to the exact content."
+        outcome = Outcome(codes.OK, result.lane, "deferred-to-git-hook", f"{shown}: {note}")
     else:
         outcome = Outcome(codes.OK, result.lane, "routine", f"{shown}: routine.")
-    state.append("audit", {"command": command, "lane": result.lane, "status": outcome.status,
+    state.append("audit", {"command": redact(command), "lane": result.lane, "status": outcome.status,
                            "code": outcome.code})
     return outcome
 

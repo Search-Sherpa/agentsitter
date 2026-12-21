@@ -19,14 +19,17 @@ from pathlib import Path
 from typing import Optional
 
 from . import config as config_mod
+from . import gitallow
 
 # A command word must not be glued to a path or another word on its left,
 # and a subcommand must not continue into a longer word on its right.
 B = r"(?<![\w./\\-])"
 E = r"(?![\w-])"
-VALUE = r"(?:\"[^\"]*\"|'[^']*'|\S+)"
+# One shell word: quoted pieces and plain characters in any mix, so `foo.bar="x y"` is one value.
+# Plain characters exclude quotes, which keeps the alternatives from overlapping.
+VALUE = r"(?:\"[^\"]*\"|'[^']*'|\\.|[^\s\"'\\])+"
 GIT = (B + r"git(?:\.exe)?(?:\s+(?:-[cC]\s*" + VALUE
-       + r"|--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix)(?:=|\s+)" + VALUE
+       + r"|--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix|attr-source)(?:=|\s+)" + VALUE
        + r"|--[\w-]+(?:=\S+)?|-\w+))*\s+")
 URL = re.compile(r"https?://[^\s'\"<>|;&)]+", re.IGNORECASE)
 LOCAL_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:[/?#]|$)", re.IGNORECASE)
@@ -45,7 +48,17 @@ BUILTIN_RULES = [
     {"id": "git-history-rewrite", "lane": 3, "category": "git",
      "pattern": GIT + r"(?:reset\b.*\s--hard\b|(?:cherry-pick|revert|am|filter-branch|filter-repo|update-ref)" + E + ")"},
     {"id": "git-hook-bypass", "lane": 3, "category": "self-protection",
-     "pattern": GIT + r"(?:(?:commit|push|merge|rebase)\b.*\s--no-v[\w-]*|commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(?:\s|$))"},
+     "pattern": GIT + r"(?:(?:commit|push|merge|rebase)\b.*\s--no-v[\w-]*|commit\b.*\s-[a-zA-Z0-9]*n[a-zA-Z0-9]*(?:\s|$))"},
+    # `send-pack` and `http-push` publish without running the pre-push hook.
+    {"id": "git-plumbing-publish", "lane": 3, "category": "git",
+     "pattern": GIT + r"(?:send-pack|http-push)" + E},
+    # Only while the setting is on: the files the push checks and the shell rules rely on.
+    # A command other than git that names one, changes into a git directory, or writes a
+    # file named .git (a linked worktree's pointer) could change what the checks read.
+    {"id": "git-state-files", "lane": 3, "category": "self-protection", "autonomous_only": True,
+     "pattern": r"\.git[/\\](?:refs|reftable|packed-refs|config|shallow|HEAD|MERGE_HEAD|info[/\\]grafts|objects[/\\]info|modules|worktrees)"
+                r"|(?:^|[\s;&|(])(?:cd|pushd|chdir|sl|set-location)\s+[\x22']?[^\s;&|\x22']*\.git[\x22']?(?:[/\\\s;&|)]|$)"
+                r"|(?:>>?\|?|\btee\b(?:\s+-\S+)*)\s*[\x22']?[^\s;&|\x22']*\.git[\x22']?(?:\s|$)"},
     {"id": "git-discard", "lane": 3, "category": "deletion",
      "pattern": GIT + r"(?:clean\b.*\s(?:-[a-zA-Z]*f|--force)|rm\b.*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?:\s|$)|branch\b.*\s-D\b|stash\s+(?:drop|clear)\b)"},
     {"id": "gh-publish", "lane": 3, "category": "git",
@@ -147,6 +160,7 @@ class Match:
     segment: str
     seat: Optional[str] = None
     git_hook: Optional[str] = None
+    reason: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -165,7 +179,8 @@ class Classification:
 
 def active_rules(cfg):
     disabled = set(cfg["rules"]["disable"])
-    rules = [r for r in BUILTIN_RULES if r["id"] not in disabled]
+    autonomous = cfg.get("git", {}).get("autonomous_feature_branch", False)
+    rules = [r for r in BUILTIN_RULES if r["id"] not in disabled and (autonomous or not r.get("autonomous_only"))]
     rules += [r for r in cfg["rules"]["extra"] if r["id"] not in disabled]
     return rules, disabled
 
@@ -423,6 +438,7 @@ def _deletion_targets(word, args, piped):
 def classify(command, cwd, cfg):
     """Classify one shell command line. Returns a Classification."""
     rules, disabled = active_rules(cfg)
+    autonomous = cfg.get("git", {}).get("autonomous_feature_branch", False) and "git-allowlist" not in disabled
     matches, chdir_seen, root = [], False, None
     for segment in split_segments(strip_heredocs(command)):
         forms = [segment]
@@ -447,6 +463,10 @@ def classify(command, cwd, cfg):
         if "governance-code" not in disabled and any(
                 spelling in slashed.lower() for spelling in _package_spellings()):
             matches.append(Match("governance-code", 3, "self-protection", segment))
+        if autonomous:
+            reason = gitallow.violation(segment, cfg) or gitallow.git_dir_write(segment)
+            if reason:
+                matches.append(Match("git-allowlist", 3, "git", segment, reason=reason))
         word, args, piped = _command_and_args(segment)
         targets = _deletion_targets(word, args, piped)
         if targets and "delete-outside-scratch" not in disabled:

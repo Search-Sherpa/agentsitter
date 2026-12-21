@@ -85,6 +85,18 @@ DEFAULTS = {
         ],
     },
     "rules": {"extra": [], "disable": []},
+    # Opt-in autonomy for plain git work. Off by default: every commit and push is
+    # lane 3. When on, our git hooks (never the shell rules) let a commit on a
+    # feature branch and a non-force push of a feature branch to an allowed remote
+    # through without a signed approval, after secret and size checks. Everything
+    # else stays lane 3. Branch names are matched as full refs, ignoring case, and
+    # may use shell-style wildcards (for example "release/*").
+    "git": {
+        "autonomous_feature_branch": False,
+        "protected_branches": ["main", "master"],
+        "allowed_remotes": ["origin"],
+        "max_file_bytes": 5242880,
+    },
     # Regular expressions for paths (with forward slashes) that are lane 3 to edit
     # or to name in a shell command, on top of the config, the trust anchor, the
     # state, git hooks and this package. Add your harness's settings paths if they differ.
@@ -137,6 +149,38 @@ def allowed_signers_path(cfg, env=None):
     return home(env) / ".config" / "agentsitter" / "allowed_signers"
 
 
+REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def validate_git(section):
+    """The git section fails closed: a wrong shape is an error, never a silent default."""
+    if not isinstance(section, dict):
+        raise ConfigError("git must be an object")
+    unknown = set(section) - set(DEFAULTS["git"])
+    if unknown:
+        raise ConfigError(f"unknown git keys: {', '.join(sorted(map(str, unknown)))}")
+    if not isinstance(section["autonomous_feature_branch"], bool):
+        raise ConfigError("git.autonomous_feature_branch must be true or false")
+    size = section["max_file_bytes"]
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise ConfigError("git.max_file_bytes must be a positive integer")
+    for key in ("protected_branches", "allowed_remotes"):
+        names = section[key]
+        if not isinstance(names, list) or not names:
+            raise ConfigError(f"git.{key} must be a non-empty list of strings")
+        for name in names:
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ConfigError(f"git.{key} holds an empty or badly spaced entry: {name!r}")
+    for name in section["allowed_remotes"]:
+        # A remote is allowed by name. A URL or a path is never a name, because git
+        # tells the hook the URL in the name's place when a push names no remote.
+        if not REMOTE_NAME.match(name) or ".." in name or name.endswith(("/", ".lock")):
+            raise ConfigError(f"git.allowed_remotes entry {name!r} is not a plain remote name")
+    for name in section["protected_branches"]:
+        if any(ord(char) < 32 or char in " ~^:\\" for char in name):
+            raise ConfigError(f"git.protected_branches entry {name!r} is not a branch name or pattern")
+
+
 def validate(cfg):
     unknown = set(cfg) - set(DEFAULTS)
     if unknown:
@@ -162,6 +206,7 @@ def validate(cfg):
                 raise ConfigError(f"seats.{builder}.{seat} names unknown advisor {advisor!r}")
             if advisor == builder:
                 raise ConfigError(f"seats.{builder}.{seat} routes a builder to its own family")
+    validate_git(cfg["git"])
     if not isinstance(cfg["protected_paths"], list):
         raise ConfigError("protected_paths must be a list of regular expressions")
     for pattern in cfg["protected_paths"]:
