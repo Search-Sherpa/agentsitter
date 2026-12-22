@@ -670,6 +670,32 @@ class BoundPlanAndBlockedLane3Test(AutoTestBase):
             self.assertEqual(self.stop().returncode, 0)
             self.assertEqual(self.read_auto_doc()["ended_reason"], "no-progress-circuit-breaker")
 
+    def test_deleting_all_checklist_items_is_plan_error_bounded_by_stall_breaker(self):
+        plan = self.write_plan("- [ ] Task A\n")
+        auto.enable(self.state, self.cfg, self.repo, self.repo, plan=str(plan), ttl=600, max_stalled=2)
+
+        # Deleting every checklist line must NOT treat the plan as completed.
+        self.write_plan("# Plan\n\nAll checklist items removed.\n")
+
+        s1 = self.stop(active=False)
+        self.assertEqual(s1.returncode, BLOCK, s1.stderr)
+        self.assertIn("cannot read bound plan", s1.stderr)
+        self.assertIn("plan file contains no checklist items", s1.stderr)
+        doc1 = self.read_auto_doc()
+        self.assertTrue(doc1["enabled"])
+        self.assertEqual(doc1["ended_reason"], "")
+
+        s2 = self.stop(active=True)
+        self.assertEqual(s2.returncode, BLOCK, s2.stderr)
+        self.assertIn("plan file contains no checklist items", s2.stderr)
+        self.assertEqual(self.read_auto_doc()["stalled_nudges"], 1)
+
+        s3 = self.stop(active=True)
+        self.assertEqual(s3.returncode, 0, s3.stderr)
+        final_doc = self.read_auto_doc()
+        self.assertFalse(final_doc["enabled"])
+        self.assertEqual(final_doc["ended_reason"], "no-progress-circuit-breaker")
+
     def test_cumulative_start_head_checkpoint_catches_committed_changes(self):
         plan = self.write_plan("- [ ] Implement feature\n")
         doc = auto.enable(self.state, self.cfg, self.repo, self.repo, plan=str(plan), ttl=600)
@@ -1151,6 +1177,203 @@ class CircuitBreakersAndRecoveryTest(AutoTestBase):
         with mock.patch.object(enforce.os, "lstat", side_effect=_fifo_for_untracked):
             with self.assertRaises(enforce.CheckpointError):
                 enforce.checkpoint(self.repo, self.cfg, self.env, self.state)
+
+    def test_max_nudges_runs_final_cumulative_checkpoint_once_then_releases(self):
+        plan = self.write_plan("- [ ] Incomplete task\n")
+        auto.enable(
+            self.state, self.cfg, self.repo, self.repo,
+            plan=str(plan), ttl=600, max_nudges=1, max_stalled=2,
+        )
+        self.add_files(4)
+        helpers.git(self.repo, "add", ".")
+        helpers.git(self.repo, "commit", "-q", "-m", "commit four files")
+
+        # First Stop consumes the 1 allowed plan nudge.
+        s1 = self.stop(active=False)
+        self.assertEqual(s1.returncode, BLOCK, s1.stderr)
+        self.assertIn("1 unblocked plan task(s) remain", s1.stderr)
+        self.assertEqual(self.read_auto_doc()["nudges"], 1)
+
+        # Second Stop reaches max_nudges and runs one bounded cumulative start_head checkpoint.
+        s2 = self.stop(active=False)
+        self.assertEqual(s2.returncode, BLOCK, s2.stderr)
+        self.assertIn("agentsitter consult --decision changeset:", s2.stderr)
+        mid_doc = self.read_auto_doc()
+        self.assertTrue(mid_doc["enabled"])
+        self.assertTrue(mid_doc["final_checkpoint_blocked"])
+
+        # Next Stop with stop_hook_active=True releases cleanly without looping.
+        s3 = self.stop(active=True)
+        self.assertEqual(s3.returncode, 0, s3.stderr)
+        final_doc = self.read_auto_doc()
+        self.assertFalse(final_doc["enabled"])
+        self.assertEqual(final_doc["ended_reason"], "max-nudges-reached")
+
+    def test_max_stalled_nudges_runs_final_cumulative_checkpoint_once_then_releases(self):
+        plan = self.write_plan("- [ ] Stuck task\n")
+        auto.enable(
+            self.state, self.cfg, self.repo, self.repo,
+            plan=str(plan), ttl=600, max_nudges=10, max_stalled=2,
+        )
+        self.add_files(4)
+        helpers.git(self.repo, "add", ".")
+        helpers.git(self.repo, "commit", "-q", "-m", "commit four files")
+
+        # Stop 1: workspace changed from initial -> stalled=0, plan nudge 1.
+        s1 = self.stop(active=False)
+        self.assertEqual(s1.returncode, BLOCK, s1.stderr)
+        self.assertEqual(self.read_auto_doc()["stalled_nudges"], 0)
+
+        # Stop 2: unchanged -> stalled=1, plan nudge 2.
+        s2 = self.stop(active=True)
+        self.assertEqual(s2.returncode, BLOCK, s2.stderr)
+        self.assertEqual(self.read_auto_doc()["stalled_nudges"], 1)
+
+        # Stop 3: stalled=2 trips max_stalled_nudges -> blocks ONCE on cumulative start_head checkpoint.
+        s3 = self.stop(active=True)
+        self.assertEqual(s3.returncode, BLOCK, s3.stderr)
+        self.assertIn("agentsitter consult --decision changeset:", s3.stderr)
+        mid_doc = self.read_auto_doc()
+        self.assertTrue(mid_doc["enabled"])
+        self.assertTrue(mid_doc["final_checkpoint_blocked"])
+        self.assertEqual(mid_doc["stalled_nudges"], 2)
+
+        # Stop 4: releases cleanly on next Stop without looping.
+        s4 = self.stop(active=True)
+        self.assertEqual(s4.returncode, 0, s4.stderr)
+        final_doc = self.read_auto_doc()
+        self.assertFalse(final_doc["enabled"])
+        self.assertEqual(final_doc["ended_reason"], "no-progress-circuit-breaker")
+        self.assertEqual(final_doc["stalled_nudges"], 2)
+
+    def test_final_checkpoint_blocked_validation_and_error_bounded(self):
+        plan = self.write_plan("- [ ] Task A\n")
+        doc = auto.enable(self.state, self.cfg, self.repo, self.repo, plan=str(plan), ttl=600, max_nudges=1)
+        # Legacy auto.json without final_checkpoint_blocked remains valid.
+        legacy_doc = dict(doc)
+        del legacy_doc["final_checkpoint_blocked"]
+        auto._validate_doc(legacy_doc)
+
+        # Non-bool final_checkpoint_blocked is rejected as corrupt state.
+        bad_doc = dict(doc, final_checkpoint_blocked="true")
+        self.write_auto_doc(bad_doc)
+        self.assertEqual(auto.status(self.state)["status"], "corrupt")
+        self.assertEqual(self.stop(active=False).returncode, 0)
+        self.assertEqual(self.read_auto_doc()["ended_reason"], "corrupt-state")
+
+        # CheckpointError during final cumulative checkpoint disables immediately without looping.
+        auto.enable(self.state, self.cfg, self.repo, self.repo, plan=str(plan), ttl=600, max_nudges=1)
+        self.add_files(1)
+        helpers.git(self.repo, "add", ".")
+        helpers.git(self.repo, "commit", "-q", "-m", "advance head")
+        cur = self.read_auto_doc()
+        cur["nudges"] = 1
+        self.write_auto_doc(cur)
+        with mock.patch.object(enforce, "checkpoint", side_effect=enforce.CheckpointError("boom")):
+            res = auto.on_stop(
+                {"cwd": str(self.repo), "hook_event_name": "Stop", "session_id": "sess-err"},
+                self.cfg, self.env, self.state,
+            )
+        self.assertIsNone(res)
+        after = self.read_auto_doc()
+        self.assertFalse(after["enabled"])
+        self.assertEqual(after["ended_reason"], "max-nudges-reached")
+
+    def test_untracked_symlink_retargeting_changes_changeset_digest(self):
+        target_a = self.tmp / "target-a.txt"
+        target_b = self.tmp / "target-b.txt"
+        target_a.write_text("alpha\n", encoding="utf-8")
+        target_b.write_text("beta\n", encoding="utf-8")
+
+        self.add_files(3)  # +1 untracked symlink = 4 files > max_files=3
+        link_path = self.repo / "untracked-link.txt"
+        try:
+            os.symlink(target_a, link_path)
+        except (OSError, NotImplementedError):
+            self.skipTest("this account cannot create symbolic links")
+
+        o1 = enforce.checkpoint(self.repo, self.cfg, self.env, self.state)
+        self.assertEqual(o1.code, codes.CONSULT_REQUIRED)
+        self.assertTrue(o1.decision.startswith("changeset:"))
+
+        consulted = self.cli(
+            "consult", "--decision", o1.decision, "--seat", "code", "--brief-file", str(self.brief)
+        )
+        self.assertEqual(consulted.returncode, codes.OK, consulted.stderr)
+        self.assertEqual(enforce.checkpoint(self.repo, self.cfg, self.env, self.state).code, codes.OK)
+
+        # Retargeting the untracked symlink must change the changeset digest and invalidate the old receipt.
+        link_path.unlink()
+        os.symlink(target_b, link_path)
+        o2 = enforce.checkpoint(self.repo, self.cfg, self.env, self.state)
+        self.assertEqual(o2.code, codes.CONSULT_REQUIRED)
+        self.assertNotEqual(o2.decision, o1.decision)
+
+    def test_untracked_symlink_target_hashed_without_following_mocked(self):
+        import stat as stat_mod
+
+        self.add_files(3)
+        (self.repo / "mock-link.txt").write_text("dummy\nline2\nline3\n", encoding="utf-8")
+        fake_link_stat = os.stat_result((stat_mod.S_IFLNK | 0o777, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        orig_lstat = os.lstat
+        orig_open = os.open
+        opened_names = []
+
+        def _lstat_with_link(path, *args, **kwargs):
+            if os.path.basename(str(path)) == "mock-link.txt":
+                return fake_link_stat
+            return orig_lstat(path, *args, **kwargs)
+
+        def _recording_open(path, *args, **kwargs):
+            opened_names.append(os.path.basename(str(path)))
+            return orig_open(path, *args, **kwargs)
+
+        with mock.patch.object(enforce.os, "lstat", side_effect=_lstat_with_link), \
+                mock.patch.object(enforce.os, "open", side_effect=_recording_open):
+            with mock.patch.object(enforce.os, "readlink", return_value="targets/one.txt") as rl1:
+                o1 = enforce.checkpoint(self.repo, self.cfg, self.env, self.state)
+                self.assertEqual(rl1.call_count, 1)
+            with mock.patch.object(enforce.os, "readlink", return_value="targets/two.txt") as rl2:
+                o2 = enforce.checkpoint(self.repo, self.cfg, self.env, self.state)
+                self.assertEqual(rl2.call_count, 1)
+            with mock.patch.object(enforce.os, "readlink", side_effect=OSError("cannot readlink")):
+                with self.assertRaises(enforce.CheckpointError):
+                    enforce.checkpoint(self.repo, self.cfg, self.env, self.state)
+
+        self.assertNotIn("mock-link.txt", opened_names)
+        self.assertEqual(o1.code, codes.CONSULT_REQUIRED)
+        self.assertEqual(o2.code, codes.CONSULT_REQUIRED)
+        self.assertNotEqual(o1.decision, o2.decision)
+
+    def test_final_checkpoint_budget_exhausted_blocks_once_then_releases(self):
+        plan = self.write_plan("- [ ] Task A\n")
+        auto.enable(
+            self.state, self.cfg, self.repo, self.repo,
+            plan=str(plan), ttl=600, max_nudges=1, max_stalled=2,
+        )
+        self.add_files(4)
+        helpers.git(self.repo, "add", ".")
+        helpers.git(self.repo, "commit", "-q", "-m", "commit four files")
+        for call in range(self.cfg["budget"]["per_window"]):
+            self.state.append("consults", {"decision": f"prev-{call}", "status": "verdict"})
+
+        cur = self.read_auto_doc()
+        cur["nudges"] = 1
+        self.write_auto_doc(cur)
+
+        s1 = self.stop(active=False)
+        self.assertEqual(s1.returncode, BLOCK, s1.stderr)
+        self.assertIn("consult budget for this window is used up", s1.stderr)
+        mid = self.read_auto_doc()
+        self.assertTrue(mid["enabled"])
+        self.assertTrue(mid["final_checkpoint_blocked"])
+        self.assertTrue(mid["budget_blocked"])
+
+        s2 = self.stop(active=True)
+        self.assertEqual(s2.returncode, 0, s2.stderr)
+        final_doc = self.read_auto_doc()
+        self.assertFalse(final_doc["enabled"])
+        self.assertEqual(final_doc["ended_reason"], "max-nudges-reached")
 
 
 class LegacyStopBehaviorUnchangedTest(AutoTestBase):

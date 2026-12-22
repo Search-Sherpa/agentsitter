@@ -355,29 +355,38 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
         except OSError as exc:
             raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
         if stat.S_ISLNK(st_info.st_mode):
-            content = b""
-        elif not stat.S_ISREG(st_info.st_mode):
+            try:
+                target = os.readlink(str(full))
+            except OSError as exc:
+                raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
+            try:
+                target_bytes = ("symlink:" + target).encode("utf-8", "surrogateescape")
+            except UnicodeEncodeError:
+                target_bytes = ("symlink:" + target).encode("utf-8", "replace")
+            files.append(path)
+            digest.update(f"\0{path}\0symlink:{hashlib.sha256(target_bytes).hexdigest()}".encode("utf-8"))
+            continue
+        if not stat.S_ISREG(st_info.st_mode):
             raise CheckpointError(f"cannot read the change set: {path} is not a regular file")
-        else:
-            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
-            if os.name != "nt":
-                flags |= getattr(os, "O_NONBLOCK", 0)
-            try:
-                fd = os.open(str(full), flags)
-            except OSError as exc:
-                raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
-            try:
-                finfo = os.fstat(fd)
-                if not stat.S_ISREG(finfo.st_mode) or (finfo.st_dev, finfo.st_ino) != (st_info.st_dev, st_info.st_ino):
-                    raise CheckpointError(f"cannot read the change set: {path} changed while reading")
-                with os.fdopen(fd, "rb") as handle:
-                    fd = -1
-                    content = handle.read()
-            except OSError as exc:
-                raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
-            finally:
-                if fd >= 0:
-                    os.close(fd)
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if os.name != "nt":
+            flags |= getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(str(full), flags)
+        except OSError as exc:
+            raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
+        try:
+            finfo = os.fstat(fd)
+            if not stat.S_ISREG(finfo.st_mode) or (finfo.st_dev, finfo.st_ino) != (st_info.st_dev, st_info.st_ino):
+                raise CheckpointError(f"cannot read the change set: {path} changed while reading")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                content = handle.read()
+        except OSError as exc:
+            raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
         files.append(path)
         lines += content.count(b"\n") + (1 if content and not content.endswith(b"\n") else 0)
         digest.update(f"\0{path}\0{hashlib.sha256(content).hexdigest()}".encode("utf-8"))

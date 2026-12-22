@@ -52,11 +52,14 @@ STATE_KEYS = frozenset({
     "stalled_nudges",
     "question_blocks",
     "budget_blocked",
+    "final_checkpoint_blocked",
     "opened_requests",
     "last_fingerprint",
     "ended_at",
     "ended_reason",
 })
+OPTIONAL_STATE_KEYS = frozenset({"final_checkpoint_blocked"})
+REQUIRED_STATE_KEYS = STATE_KEYS - OPTIONAL_STATE_KEYS
 
 
 class AutoError(Exception):
@@ -162,7 +165,10 @@ def _state_lock(st, deadline=None):
 
 
 def _validate_doc(doc):
-    if not isinstance(doc, dict) or set(doc) != STATE_KEYS:
+    if not isinstance(doc, dict):
+        raise StateCorruptError("auto state has missing or unexpected keys")
+    keys = set(doc)
+    if not REQUIRED_STATE_KEYS.issubset(keys) or not keys.issubset(STATE_KEYS):
         raise StateCorruptError("auto state has missing or unexpected keys")
     if not _is_strict_int(doc["v"]) or doc["v"] != 1:
         raise StateCorruptError("auto state version must be 1")
@@ -191,6 +197,8 @@ def _validate_doc(doc):
             raise StateCorruptError(f"auto state {key} must be a positive integer")
     if not isinstance(doc["block_ask_user"], bool) or not isinstance(doc["budget_blocked"], bool):
         raise StateCorruptError("auto state block_ask_user/budget_blocked must be booleans")
+    if "final_checkpoint_blocked" in doc and not isinstance(doc["final_checkpoint_blocked"], bool):
+        raise StateCorruptError("auto state final_checkpoint_blocked must be a boolean")
     for key in ("nudges", "stalled_nudges", "question_blocks"):
         if not _is_strict_int(doc[key]) or doc[key] < 0:
             raise StateCorruptError(f"auto state {key} must be a non-negative integer")
@@ -258,6 +266,7 @@ def _disabled_stub(reason, now=None):
         "stalled_nudges": 0,
         "question_blocks": 0,
         "budget_blocked": False,
+        "final_checkpoint_blocked": False,
         "opened_requests": [],
         "last_fingerprint": "",
         "ended_at": now,
@@ -716,6 +725,7 @@ def enable(st, cfg, project_root, cwd, plan=None, ttl=None, max_nudges=None,
         "stalled_nudges": 0,
         "question_blocks": 0,
         "budget_blocked": False,
+        "final_checkpoint_blocked": False,
         "opened_requests": [],
         "last_fingerprint": initial_fp,
         "ended_at": None,
@@ -793,6 +803,7 @@ def status(st, cfg=None, env=None):
         "max_question_blocks": doc["max_question_blocks"],
         "block_ask_user": doc["block_ask_user"],
         "budget_blocked": doc["budget_blocked"],
+        "final_checkpoint_blocked": doc.get("final_checkpoint_blocked", False),
         "opened_requests": list(doc["opened_requests"]),
         "ended_at": doc["ended_at"],
         "ended_reason": doc["ended_reason"],
@@ -948,6 +959,71 @@ def _format_plan_nudge(unblocked, delta, doc, new_nudges):
     return " ".join(parts)
 
 
+def _release_or_final_checkpoint(cwd, root, cfg, env, st, snapshot, deadline, expected_sid,
+                                 ended_reason, *, stalled_count=None):
+    """Before releasing on a breaker, run one bounded cumulative start_head checkpoint."""
+    expected_id = snapshot["activation_id"]
+    if not snapshot.get("final_checkpoint_blocked", False) and snapshot["start_head"]:
+        try:
+            _, head_now = _current_head(root, deadline=deadline)
+        except FingerprintError:
+            head_now = ""
+        if head_now and head_now != snapshot["start_head"]:
+            try:
+                outcome = enforce.checkpoint(
+                    cwd, cfg, env, st, base=snapshot["start_head"], deadline=deadline
+                )
+            except enforce.CheckpointError:
+                outcome = None
+            if outcome is not None and (
+                outcome.code == codes.CONSULT_REQUIRED
+                or (outcome.code == codes.BUDGET_EXHAUSTED and not snapshot["budget_blocked"])
+            ):
+                def _mark_final_blocked(cur):
+                    if cur.get("final_checkpoint_blocked", False):
+                        return False
+                    cur["final_checkpoint_blocked"] = True
+                    if outcome.code == codes.BUDGET_EXHAUSTED:
+                        cur["budget_blocked"] = True
+                    if stalled_count is not None:
+                        cur["stalled_nudges"] = stalled_count
+
+                saved, _ = _mutate_active(
+                    st, expected_id, _mark_final_blocked,
+                    deadline=deadline, session_id=expected_sid,
+                    require_unexpired=True,
+                    require_not_budget_blocked=(outcome.code == codes.BUDGET_EXHAUSTED),
+                )
+                if saved:
+                    _best_effort_audit(st, {
+                        "event": "auto-nudge",
+                        "activation_id": expected_id,
+                        "reason": "final-checkpoint-" + outcome.status,
+                    })
+                    return 2, outcome.message
+
+    def _disable_breaker(cur):
+        cur["enabled"] = False
+        cur["ended_at"] = int(time.time())
+        cur["ended_reason"] = ended_reason
+        if stalled_count is not None and not cur.get("final_checkpoint_blocked", False):
+            cur["stalled_nudges"] = stalled_count
+
+    saved, _ = _mutate_active(
+        st, expected_id, _disable_breaker, deadline=deadline, session_id=expected_sid
+    )
+    if saved:
+        audit_rec = {
+            "event": "auto-off",
+            "activation_id": expected_id,
+            "reason": ended_reason,
+        }
+        if stalled_count is not None:
+            audit_rec["stalled_nudges"] = stalled_count
+        _best_effort_audit(st, audit_rec)
+    return None
+
+
 def on_stop(payload, cfg, env, st):
     """Run the Phase 2 Stop state machine when auto is active for this session.
 
@@ -970,6 +1046,7 @@ def on_stop(payload, cfg, env, st):
     now = int(time.time())
 
     # Steps 2-6 under lock: validate, check session/expiry, bind session_id, check nudge cap.
+    max_nudges_tripped = False
     try:
         with _state_lock(st, deadline=deadline):
             try:
@@ -1003,25 +1080,32 @@ def on_stop(payload, cfg, env, st):
                     _best_effort_audit(st, {"event": "auto-state-error", "where": "stop", "detail": sanitize_summary(str(exc))})
                     return None
             if doc["nudges"] >= doc["max_nudges"]:
-                doc["enabled"] = False
-                doc["ended_at"] = now
-                doc["ended_reason"] = "max-nudges-reached"
-                try:
-                    _save_unlocked(st, doc)
-                except OSError:
-                    pass
-                _best_effort_audit(st, {
-                    "event": "auto-off",
-                    "activation_id": doc["activation_id"],
-                    "reason": "max-nudges-reached",
-                })
-                return None
+                if doc.get("final_checkpoint_blocked", False) or not doc["start_head"]:
+                    doc["enabled"] = False
+                    doc["ended_at"] = now
+                    doc["ended_reason"] = "max-nudges-reached"
+                    try:
+                        _save_unlocked(st, doc)
+                    except OSError:
+                        pass
+                    _best_effort_audit(st, {
+                        "event": "auto-off",
+                        "activation_id": doc["activation_id"],
+                        "reason": "max-nudges-reached",
+                    })
+                    return None
+                max_nudges_tripped = True
             snapshot = dict(doc)
             snapshot["initial_task_hashes"] = list(doc["initial_task_hashes"])
             snapshot["opened_requests"] = list(doc["opened_requests"])
     except (AutoError, LockTimeoutError, OSError, RecursionError, ValueError, TypeError) as exc:
         _best_effort_audit(st, {"event": "auto-lock-error", "where": "stop", "detail": sanitize_summary(str(exc))})
         return None
+
+    if max_nudges_tripped:
+        return _release_or_final_checkpoint(
+            cwd, root, cfg, env, st, snapshot, deadline, expected_sid, "max-nudges-reached"
+        )
 
     expected_id = snapshot["activation_id"]
 
@@ -1036,6 +1120,8 @@ def on_stop(payload, cfg, env, st):
                 snapshot["plan"], root, cfg["auto"]["plan_must_be_in_repo"], cwd=root
             )
             tasks = parse_plan(plan_text)
+            if not tasks:
+                raise PlanError("plan file contains no checklist items")
             done_tasks, unblocked, blocked_lane3 = _classify_tasks(
                 tasks, snapshot, st, cfg, env, deadline=deadline
             )
@@ -1056,24 +1142,12 @@ def on_stop(payload, cfg, env, st):
     stalled = (snapshot["stalled_nudges"] + 1) if stalled_this_stop else 0
 
     # Step 8: stall circuit breaker.
-    if stalled >= snapshot["max_stalled_nudges"]:
-        def _trip_stall(cur):
-            cur["enabled"] = False
-            cur["ended_at"] = int(time.time())
-            cur["ended_reason"] = "no-progress-circuit-breaker"
-            cur["stalled_nudges"] = stalled
-
-        saved, _ = _mutate_active(
-            st, expected_id, _trip_stall, deadline=deadline, session_id=expected_sid
+    if stalled >= snapshot["max_stalled_nudges"] or snapshot.get("final_checkpoint_blocked", False):
+        return _release_or_final_checkpoint(
+            cwd, root, cfg, env, st, snapshot, deadline, expected_sid,
+            "no-progress-circuit-breaker",
+            stalled_count=stalled if stalled >= snapshot["max_stalled_nudges"] else None,
         )
-        if saved:
-            _best_effort_audit(st, {
-                "event": "auto-off",
-                "activation_id": expected_id,
-                "reason": "no-progress-circuit-breaker",
-                "stalled_nudges": stalled,
-            })
-        return None
 
     def _expire_if_needed():
         if int(time.time()) >= snapshot["expires_at"]:
