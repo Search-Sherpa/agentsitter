@@ -588,11 +588,9 @@ class BoundPlanAndBlockedLane3Test(AutoTestBase):
 
         self.write_plan(f"- [ ] Publish BLOCKED_LANE_3({req_id})\n")
         future = int(time.time()) + self.cfg["approval"]["ttl_seconds"] + 60
+        action = gate.load_request(self.state, req_id)["action"]
         with mock.patch.object(gate.time, "time", return_value=future):
-            verdict = gate.verify(
-                self.state, {"kind": "command", "command": "npm publish", "cwd": str(self.repo).replace("\\", "/")},
-                self.cfg, self.env, consume=False,
-            )
+            verdict = gate.verify(self.state, action, self.cfg, self.env, consume=False)
             self.assertEqual((verdict.ok, verdict.code), (False, "invalid"))
             result = auto.on_stop(
                 {"cwd": str(self.repo), "hook_event_name": "Stop", "session_id": "sess-1"},
