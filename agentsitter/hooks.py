@@ -25,9 +25,9 @@ MARKER = "agentsitter hook"
 # install-hooks replaces them without --force. Trust still needs the exact text.
 MARKERS = (MARKER, "agent-babysitter hook")
 PACKAGE_PARENT = Path(__file__).resolve().parent.parent
-SHELL_TOOLS = {"Bash", "PowerShell"}
+SHELL_TOOLS = set(config.SHELL_TOOLS)
 PATCH_TOOL = "apply_patch"
-EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit", PATCH_TOOL}
+EDIT_TOOLS = set(config.EDIT_TOOLS)
 PATCH_FILE_HEADER = re.compile(r"\*\*\* (Add|Delete|Update) File: (.+)")
 PATCH_MOVE_HEADER = "*** Move to: "
 ENV_TEMPLATES = {"example", "sample", "template", "dist"}
@@ -222,6 +222,9 @@ def git_hook(name, argv, stdin_text, cfg, env):
     outcome = enforce.approval_outcome(st, action, cfg, env, True, 3, what)
     if outcome.code == codes.OK:
         return codes.OK
+    if outcome.code in (codes.APPROVAL_REQUIRED, codes.APPROVAL_INVALID) and outcome.request_id:
+        from . import auto
+        auto.record_opened_request(st, cfg, outcome.request_id)
     print(f"agentsitter: blocked {what} in {action['repo']}.\n{outcome.message}\n"
           "Retry the same git command after approving. A human can bypass their own hooks "
           "with git's --no-verify.", file=sys.stderr)
@@ -293,21 +296,22 @@ def _patch_targets(command):
     return targets
 
 
-def agent_hook(stdin_text, cfg, env):
-    from . import enforce
+def parse_hook_payload(stdin_text):
+    payload = json.loads(stdin_text)
+    if not isinstance(payload, dict):
+        raise ValueError("payload is not a JSON object")
+    return payload
 
-    try:
-        payload = json.loads(stdin_text)
-        if not isinstance(payload, dict):
-            raise ValueError("payload is not a JSON object")
-    except ValueError as exc:
-        print(f"agentsitter: hook input is not valid JSON ({exc}); blocking.", file=sys.stderr)
-        return 2
+
+def agent_hook_payload(payload, cfg, env):
+    from . import auto, enforce
+
     cwd = payload.get("cwd") or os.getcwd()
     event = payload.get("hook_event_name")
     st = state_mod.for_project(lanes.project_root(cwd), env)
 
     if event == "PreToolUse":
+        auto.observe_session(payload, cfg, st)
         tool = payload.get("tool_name")
         tool_input = payload.get("tool_input") or {}
         if (tool in SHELL_TOOLS or tool in EDIT_TOOLS) and not isinstance(tool_input, dict):
@@ -321,6 +325,8 @@ def agent_hook(stdin_text, cfg, env):
             outcome = enforce.check_command(command, cwd, cfg, env, st, mode="hook", consume=True)
             if outcome.code == codes.OK:
                 return 0
+            if outcome.code in (codes.APPROVAL_REQUIRED, codes.APPROVAL_INVALID) and outcome.request_id:
+                auto.record_opened_request(st, cfg, outcome.request_id, session_id=payload.get("session_id"))
             print(f"agentsitter: {outcome.message}", file=sys.stderr)
             return 2
         if tool in EDIT_TOOLS:
@@ -350,16 +356,42 @@ def agent_hook(stdin_text, cfg, env):
                                                detail=tool_input)
             if outcome.code == codes.OK:
                 return 0
+            if outcome.code in (codes.APPROVAL_REQUIRED, codes.APPROVAL_INVALID) and outcome.request_id:
+                auto.record_opened_request(st, cfg, outcome.request_id, session_id=payload.get("session_id"))
             print(f"agentsitter: {outcome.message}", file=sys.stderr)
             return 2
+        if tool in set(cfg["auto"]["question_tools"]):
+            code, message = auto.on_question(payload, cfg, st)
+            if code != 0 and message:
+                print(f"agentsitter: {message}", file=sys.stderr)
+            return code
         return 0
 
     if event == "Stop":
+        result = auto.on_stop(payload, cfg, env, st)
+        if result is not None:
+            code, message = result
+            if code != 0 and message:
+                print(f"agentsitter: {message}", file=sys.stderr)
+            return code
         if payload.get("stop_hook_active"):
             return 0
-        outcome = enforce.checkpoint(cwd, cfg, env, st)
+        try:
+            outcome = enforce.checkpoint(cwd, cfg, env, st)
+        except enforce.CheckpointError as exc:
+            print(f"agentsitter: {exc}", file=sys.stderr)
+            return 2
         if outcome.code in (codes.CONSULT_REQUIRED, codes.BUDGET_EXHAUSTED):
             print(f"agentsitter: {outcome.message}", file=sys.stderr)
             return 2
         return 0
     return 0
+
+
+def agent_hook(stdin_text, cfg, env):
+    try:
+        payload = parse_hook_payload(stdin_text)
+    except ValueError as exc:
+        print(f"agentsitter: hook input is not valid JSON ({exc}); blocking.", file=sys.stderr)
+        return 2
+    return agent_hook_payload(payload, cfg, env)

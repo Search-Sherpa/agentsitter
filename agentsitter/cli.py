@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import codes, config, consult, enforce, gate, hooks, lanes, state
+from . import auto, codes, config, consult, enforce, gate, hooks, lanes, state
 
 
 def _fail(message, code):
@@ -126,22 +126,7 @@ def cmd_checkpoint(args):
     return outcome.code
 
 
-def summarize(action):
-    kind = action.get("kind")
-    if kind == "command":
-        return f"{action.get('command')}  (in {action.get('cwd')})"
-    if kind in ("git-commit", "git-merge-commit"):
-        return f"commit tree {str(action.get('tree'))[:12]} on {str(action.get('parent'))[:12]} in {action.get('repo')}"
-    if kind == "git-push":
-        refs = ", ".join(f"{u[0]} -> {u[2]}" for u in action.get("updates", []) if len(u) >= 3)
-        return f"push to {action.get('remote')}: {refs}"
-    if kind == "git-rebase":
-        return f"rebase {action.get('branch')} onto {action.get('upstream')} in {action.get('repo')}"
-    if kind == "edit":
-        return f"{action.get('tool')} {action.get('path')}"
-    if kind == "budget-reset":
-        return f"reset the consult budget ({action.get('consults')} consults so far)"
-    return json.dumps(action, sort_keys=True)[:200]
+summarize = enforce.summarize
 
 
 def cmd_requests(args):
@@ -305,14 +290,97 @@ def cmd_status(args):
     anchor = config.allowed_signers_path(cfg, os.environ)
     print(f"trust anchor: {anchor.as_posix()} ({'present' if anchor.is_file() else 'missing'})")
     print(f"pending requests: {len(gate.pending(st))}")
+    auto_info = auto.status(st, cfg, os.environ)
+    if auto_info["enabled"]:
+        mode = f"plan {auto_info['plan']}" if auto_info.get("plan") else "ad-hoc"
+        print(f"autonomous continuation: ON ({mode}; nudges {auto_info['nudges']}/{auto_info['max_nudges']}, "
+              f"{auto_info['remaining_seconds']}s remaining)")
+    else:
+        print(f"autonomous continuation: {auto_info['status']}")
+    return codes.OK
+
+
+def cmd_auto(args):
+    cfg = config.load(os.environ)
+    action = args.auto_action
+    if action == "status":
+        info = auto.status(_state(), cfg, os.environ)
+        if args.json:
+            print(json.dumps(info, sort_keys=True))
+        elif info["status"] == "off":
+            print("Autonomous continuation: off")
+        elif info["status"] in ("corrupt", "unavailable"):
+            print(f"Autonomous continuation: {info['status']} ({info.get('error', '')})")
+        else:
+            mode = f"plan {info['plan']}" if info.get("plan") else "ad-hoc"
+            print(f"Autonomous continuation: {info['status']} ({mode})")
+            print(f"  activation: {info['activation_id']}")
+            print(f"  session_id: {info['session_id'] or '(unbound)'}")
+            print(f"  nudges: {info['nudges']}/{info['max_nudges']} | "
+                  f"stalled: {info['stalled_nudges']}/{info['max_stalled_nudges']} | "
+                  f"question blocks: {info['question_blocks']}/{info['max_question_blocks']}")
+            print(f"  remaining seconds: {info['remaining_seconds']}")
+            if info.get("ended_reason"):
+                print(f"  ended reason: {info['ended_reason']}")
+        return codes.OK
+
+    refusal = _agent_session_reason(cfg)
+    if refusal:
+        return _fail(
+            f"auto {action} refused: {refusal}. Autonomous mode can only be changed by a human "
+            "in their own terminal.",
+            codes.APPROVE_REFUSED,
+        )
+
+    cwd = os.getcwd()
+    root = lanes.project_root(cwd)
+    st = state.for_project(root, os.environ)
+    if action == "on":
+        doc = auto.enable(
+            st, cfg, root, cwd,
+            plan=args.plan,
+            ttl=args.ttl,
+            max_nudges=args.max_nudges,
+            max_stalled=args.max_stalled,
+            max_question_blocks=args.max_question_blocks,
+            allow_ask_user=args.allow_ask_user,
+        )
+        mode = f"plan={doc['plan']}" if doc["plan"] else "ad-hoc"
+        ttl_s = doc["expires_at"] - doc["enabled_at"]
+        print(f"Autonomous continuation enabled ({mode}, activation={doc['activation_id']}, "
+              f"ttl={ttl_s}s, max_nudges={doc['max_nudges']}).")
+        return codes.OK
+
+    doc, changed = auto.disable(st, reason="manual")
+    if changed:
+        print("Autonomous continuation disabled.")
+    else:
+        print("Autonomous continuation is already off.")
     return codes.OK
 
 
 def cmd_hook(args):
     if args.hook_kind == "agent":
         try:
+            stdin_text = sys.stdin.buffer.read().decode("utf-8")
+            payload = hooks.parse_hook_payload(stdin_text)
+        except Exception as exc:
+            print(f"agentsitter: hook input is not valid JSON ({exc}); blocking.", file=sys.stderr)
+            return 2
+        if payload.get("hook_event_name") == "Stop":
+            try:
+                cfg = config.load(os.environ)
+                return hooks.agent_hook_payload(payload, cfg, os.environ)
+            except Exception as exc:
+                if payload.get("stop_hook_active"):
+                    print(f"agentsitter: stop hook error ({exc}); allowing stop to avoid loop.",
+                          file=sys.stderr)
+                    return 0
+                print(f"agentsitter: hook error ({exc}); blocking.", file=sys.stderr)
+                return 2
+        try:
             cfg = config.load(os.environ)
-            return hooks.agent_hook(sys.stdin.buffer.read().decode("utf-8"), cfg, os.environ)
+            return hooks.agent_hook_payload(payload, cfg, os.environ)
         except Exception as exc:  # fail closed: any error blocks the tool call
             print(f"agentsitter: hook error ({exc}); blocking.", file=sys.stderr)
             return 2
@@ -374,6 +442,23 @@ def build_parser():
     p = sub.add_parser("status", help="show governance status for this project")
     p.set_defaults(func=cmd_status)
 
+    p = sub.add_parser("auto", help="manage bounded autonomous continuation mode")
+    auto_sub = p.add_subparsers(dest="auto_action", metavar="ACTION")
+    auto_sub.required = True
+    on_p = auto_sub.add_parser("on", help="(approver only) enable autonomous continuation")
+    on_p.add_argument("--plan", help="markdown checklist plan file path")
+    on_p.add_argument("--ttl", type=int, help="time-to-live in seconds (required without --plan)")
+    on_p.add_argument("--max-nudges", type=int, help="maximum Stop nudges for this activation")
+    on_p.add_argument("--max-stalled", type=int, help="maximum no-progress Stop nudges before trip")
+    on_p.add_argument("--max-question-blocks", type=int, help="maximum blocked question-tool calls")
+    on_p.add_argument("--allow-ask-user", action="store_true", help="do not block question tools")
+    on_p.set_defaults(func=cmd_auto)
+    off_p = auto_sub.add_parser("off", help="(approver only) disable autonomous continuation")
+    off_p.set_defaults(func=cmd_auto)
+    st_p = auto_sub.add_parser("status", help="show autonomous continuation status")
+    st_p.add_argument("--json", action="store_true")
+    st_p.set_defaults(func=cmd_auto)
+
     p = sub.add_parser("hook", help="entry points called by git and agent harnesses")
     hook_sub = p.add_subparsers(dest="hook_kind", metavar="KIND")
     hook_sub.required = True
@@ -412,4 +497,6 @@ def main(argv=None):
     except config.ConfigError as exc:
         return _fail(str(exc), codes.USAGE)
     except enforce.CheckpointError as exc:
+        return _fail(str(exc), codes.USAGE)
+    except auto.AutoError as exc:
         return _fail(str(exc), codes.USAGE)

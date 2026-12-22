@@ -86,7 +86,12 @@ def scan_text(label, text, extra_terms=()):
 
 def repo_files(root=REPO_ROOT):
     for directory, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.endswith(".egg-info"))
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in SKIP_DIRS
+            and not d.endswith(".egg-info")
+            and not (d == ".worktrees" and Path(directory) == Path(root))
+        )
         for name in sorted(files):
             if name.endswith(SKIP_SUFFIXES) or name in SKIP_FILES:
                 continue
@@ -170,11 +175,14 @@ class ScannerPositiveControlTest(unittest.TestCase):
             root = Path(tmp)
             leak = "x " + "/" + "home" + "/" + "dave" + "/y\n"
             for rel in ("src/a.txt", "__pycache__/b.txt", "pkg.egg-info/c.txt", "build/d.txt",
-                        ".git/e.txt", "f.pyc"):
+                        ".git/e.txt", "f.pyc", ".worktrees/w/g.txt", "src/.worktrees/h.txt"):
                 path = root / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(leak.encode("utf-8"))
-            self.assertEqual(scan_repo(root), ["src/a.txt:1: home directory path"])
+            self.assertEqual(
+                scan_repo(root),
+                ["src/a.txt:1: home directory path", "src/.worktrees/h.txt:1: home directory path"],
+            )
 
 
 if __name__ == "__main__":

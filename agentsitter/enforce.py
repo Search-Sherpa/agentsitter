@@ -6,10 +6,13 @@ otherwise a request is opened for the approver.
 """
 
 import hashlib
+import json
 import os
 import re
 import shlex
+import stat
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +50,24 @@ USERINFO = re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^/\s@'\x22]+@", re.IGNORECASE)
 def redact(text):
     """The text with any URL credential (`scheme://user:secret@host`) hidden. For display and logs only."""
     return USERINFO.sub(r"\1***@", text)
+
+
+def summarize(action):
+    kind = action.get("kind")
+    if kind == "command":
+        return f"{action.get('command')}  (in {action.get('cwd')})"
+    if kind in ("git-commit", "git-merge-commit"):
+        return f"commit tree {str(action.get('tree'))[:12]} on {str(action.get('parent'))[:12]} in {action.get('repo')}"
+    if kind == "git-push":
+        refs = ", ".join(f"{u[0]} -> {u[2]}" for u in action.get("updates", []) if len(u) >= 3)
+        return f"push to {action.get('remote')}: {refs}"
+    if kind == "git-rebase":
+        return f"rebase {action.get('branch')} onto {action.get('upstream')} in {action.get('repo')}"
+    if kind == "edit":
+        return f"{action.get('tool')} {action.get('path')}"
+    if kind == "budget-reset":
+        return f"reset the consult budget ({action.get('consults')} consults so far)"
+    return json.dumps(action, sort_keys=True)[:200]
 
 
 def command_action(command, cwd):
@@ -211,7 +232,7 @@ def _git_hook_covers(match, command, cwd, chdir, strict=False):
 
 
 def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
-    result = lanes.classify(command, cwd, cfg)
+    result = lanes.classify(command, cwd, cfg, env=env)
     chdir = _changes_directory(command)
     live, deferred_to_git = [], False
     for match in result.matches:
@@ -222,7 +243,11 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
 
     action = command_action(command, cwd)
     shown = f"`{redact(action['command'])}`"
-    if mode == "hook" and any(m.lane == 3 for m in live) and RUN_PREFIX.match(command):
+    if any(m.terminal_only for m in live):
+        outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "terminal-only",
+                          f"{shown} can only be run by the approver in their own terminal; "
+                          "refusing without opening an approval request.")
+    elif mode == "hook" and any(m.lane == 3 for m in live) and RUN_PREFIX.match(command):
         # Approving here and again inside `agentsitter run` would spend the approval
         # twice, so the hook sends the agent to the unwrapped command instead.
         outcome = Outcome(codes.APPROVAL_REQUIRED, result.lane, "approval-required",
@@ -249,17 +274,34 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     return outcome
 
 
-def _git(root, *args):
-    return subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
-                          capture_output=True, timeout=60)
-
-
 class CheckpointError(Exception):
     """The change set cannot be read. Callers fail closed: unknown is not routine."""
 
 
-def _git_output(root, *args):
-    done = _git(root, *args)
+CHECKPOINT_BASE_RE = re.compile(r"^(?:HEAD|[0-9a-f]{40}(?:[0-9a-f]{24})?)$")
+
+
+def _remaining_timeout(deadline, default=60):
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CheckpointError("cannot read the change set: hook deadline exceeded")
+    return remaining
+
+
+def _git(root, *args, deadline=None):
+    try:
+        return subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
+                              capture_output=True, timeout=_remaining_timeout(deadline))
+    except subprocess.TimeoutExpired as exc:
+        raise CheckpointError(f"cannot read the change set: git {args[0]} timed out") from exc
+    except OSError as exc:
+        raise CheckpointError(f"cannot read the change set: git {args[0]} failed ({exc})") from exc
+
+
+def _git_output(root, *args, deadline=None):
+    done = _git(root, *args, deadline=deadline)
     if done.returncode != 0:
         detail = done.stderr.decode("utf-8", "replace").strip().splitlines()
         raise CheckpointError(f"cannot read the change set: git {args[0]} failed"
@@ -267,24 +309,34 @@ def _git_output(root, *args):
     return done.stdout
 
 
-def checkpoint(cwd, cfg, env, state):
+def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     """Lane 2 when the finished change set is big or touches sensitive paths."""
-    found = _git(cwd, "rev-parse", "--show-toplevel")
+    found = _git(cwd, "rev-parse", "--show-toplevel", deadline=deadline)
     if found.returncode != 0 or not found.stdout.strip():
         return Outcome(codes.OK, 1, "routine", "Not a git repository: no change set to check.")
     root = Path(found.stdout.decode("utf-8").strip())
-    head = _git(root, "rev-parse", "--verify", "-q", "HEAD")
-    if head.returncode == 0:
-        base = "HEAD"
+    if base is not None:
+        if not isinstance(base, str) or not CHECKPOINT_BASE_RE.fullmatch(base):
+            raise CheckpointError("cannot read the change set: invalid checkpoint base")
     else:
-        base = subprocess.run(["git", "-C", str(root), "hash-object", "-t", "tree", "--stdin"], input=b"",
-                              capture_output=True, timeout=60).stdout.decode("ascii").strip()
+        head = _git(root, "rev-parse", "--verify", "-q", "HEAD", deadline=deadline)
+        if head.returncode == 0:
+            base = "HEAD"
+        else:
+            try:
+                done = subprocess.run(
+                    ["git", "-C", str(root), "hash-object", "-t", "tree", "--stdin"],
+                    input=b"", capture_output=True, timeout=_remaining_timeout(deadline),
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise CheckpointError(f"cannot read the change set: git hash-object failed ({exc})") from exc
+            base = done.stdout.decode("ascii").strip()
     if not base:
         raise CheckpointError("cannot read the change set: git could not name a base to compare against")
     diff_args = ("diff", "--no-color", "--no-ext-diff", "--no-renames")
-    patch = _git_output(root, *diff_args, "--binary", base)
-    numstat = _git_output(root, *diff_args, "--numstat", "-z", base).decode("utf-8", "replace")
-    untracked = [p for p in _git_output(root, "ls-files", "--others", "--exclude-standard", "-z")
+    patch = _git_output(root, *diff_args, "--binary", base, "--", deadline=deadline)
+    numstat = _git_output(root, *diff_args, "--numstat", "-z", base, "--", deadline=deadline).decode("utf-8", "replace")
+    untracked = [p for p in _git_output(root, "ls-files", "--others", "--exclude-standard", "-z", deadline=deadline)
                  .decode("utf-8", "replace").split("\0") if p]
 
     files, lines = [], 0
@@ -295,12 +347,37 @@ def checkpoint(cwd, cfg, env, state):
             lines += sum(int(n) for n in parts[:2] if n.isdigit())
     digest = hashlib.sha256(patch)
     for path in sorted(untracked):
+        if deadline is not None and time.monotonic() > deadline:
+            raise CheckpointError("cannot read the change set: hook deadline exceeded")
+        full = root / path
         try:
-            content = (root / path).read_bytes()
+            st_info = os.lstat(str(full))
         except OSError as exc:
-            if not (root / path).is_symlink():  # a dangling link has no content to count
-                raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
+            raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
+        if stat.S_ISLNK(st_info.st_mode):
             content = b""
+        elif not stat.S_ISREG(st_info.st_mode):
+            raise CheckpointError(f"cannot read the change set: {path} is not a regular file")
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            if os.name != "nt":
+                flags |= getattr(os, "O_NONBLOCK", 0)
+            try:
+                fd = os.open(str(full), flags)
+            except OSError as exc:
+                raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
+            try:
+                finfo = os.fstat(fd)
+                if not stat.S_ISREG(finfo.st_mode) or (finfo.st_dev, finfo.st_ino) != (st_info.st_dev, st_info.st_ino):
+                    raise CheckpointError(f"cannot read the change set: {path} changed while reading")
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    content = handle.read()
+            except OSError as exc:
+                raise CheckpointError(f"cannot read the change set: {path}: {exc}") from exc
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         files.append(path)
         lines += content.count(b"\n") + (1 if content and not content.endswith(b"\n") else 0)
         digest.update(f"\0{path}\0{hashlib.sha256(content).hexdigest()}".encode("utf-8"))
