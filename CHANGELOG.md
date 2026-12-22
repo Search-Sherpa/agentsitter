@@ -6,6 +6,39 @@ any release may change behaviour.
 
 ## Unreleased
 
+Opt-in bounded autonomous continuation (`agentsitter auto`), off by default.
+
+- New `agentsitter auto on|off|status` subcommands and `auto` config section
+  (`max_nudges`, `max_stalled_nudges`, `max_question_blocks`,
+  `default_ttl_seconds`, `max_ttl_seconds`, `block_ask_user`, `question_tools`,
+  `plan_must_be_in_repo`, `hook_timeout_seconds`). Invalid shapes or out-of-range
+  caps fail closed in `config.validate`.
+- `agentsitter auto on` and `off` are refused in agent sessions and non-TTY
+  terminals (exit 22). The new `governance-auto` rule refuses shell attempts to
+  mutate `auto` mode without opening an approval request while leaving
+  `agentsitter auto status` lane 1. `governance-state` now protects custom
+  `AGENTSITTER_STATE_DIR` paths in shell commands.
+- `PreToolUse` intercepts configured `auto.question_tools` (and
+  `examples/agent-hook-settings.json` adds `AskUserQuestion` to the matcher),
+  blocking with exit 2 up to `max_question_blocks` and logging only tool name
+  and `input_sha256` (never raw question text).
+- First `PreToolUse` or `Stop` event binds `auto.json` to that `session_id`;
+  other, empty or missing sessions treat `auto` as off.
+- Bound plan mode (`--plan`) tracks markdown checklist tasks outside fenced code
+  blocks, enforces `plan_must_be_in_repo` without symbolic links, reports task
+  deltas against initial hashes, accepts only genuinely opened, unapproved,
+  activation-scoped `BLOCKED_LANE_3(<id>)` blockers with redacted summaries,
+  and checks cumulative changes against `start_head` (including unborn repos)
+  when commits were made during the plan. Ad-hoc mode (no `--plan`) requires an
+  explicit `--ttl`.
+- Circuit breakers (`max_nudges`, `max_stalled_nudges` fingerprint,
+  `max_question_blocks`, TTL expiry, persistent `budget_blocked`, bounded
+  `CheckpointError`, corrupt `auto.json` recovery, and `activation_id`
+  generation guards) degrade safely to exit 0. Legacy `Stop` behaviour when
+  `auto` is off is unchanged.
+- `.gitignore` ignores `.worktrees/`, and `tests/test_clean_room.py` skips
+  `.worktrees/` at the repository root.
+
 Opt-in autonomy for feature-branch git, off by default.
 
 - New `git` config section: `autonomous_feature_branch` (default `false`),

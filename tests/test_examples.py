@@ -35,7 +35,10 @@ class ExampleHookSettingsTest(unittest.TestCase):
         text = (REPO_ROOT / "examples" / "agent-hook-settings.json").read_text(encoding="utf-8")
         hooks = json.loads(text)["hooks"]
         [pre] = hooks["PreToolUse"]
-        self.assertEqual(set(pre["matcher"].split("|")), hooks_mod.SHELL_TOOLS | hooks_mod.EDIT_TOOLS)
+        self.assertEqual(
+            set(pre["matcher"].split("|")),
+            hooks_mod.SHELL_TOOLS | hooks_mod.EDIT_TOOLS | set(config.defaults()["auto"]["question_tools"]),
+        )
         self.assertEqual(pre["hooks"][0]["command"], "agentsitter hook agent")
         [stop] = hooks["Stop"]
         self.assertEqual(stop["hooks"][0]["command"], "agentsitter hook agent")

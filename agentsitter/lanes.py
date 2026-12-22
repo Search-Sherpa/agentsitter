@@ -104,8 +104,10 @@ BUILTIN_RULES = [
     # ---- lane 3: the governance system protecting itself -----------------------
     # The babysitter / agent-babysitter / BABYSITTER_ forms are the pre-0.2.0 names. An
     # older release can still be installed alongside this one, so they stay guarded.
-    {"id": "self-approval", "lane": 3, "category": "self-protection",
+    {"id": "self-approval", "lane": 3, "category": "self-protection", "terminal_only": True,
      "pattern": B + r"(?:agentsitter|(?:agent[-_])?babysitter)(?:\.exe)?\s+approve\b|" + B + r"ssh-keygen(?:\.exe)?\b.*\s-Y\s+sign\b"},
+    {"id": "governance-auto", "lane": 3, "category": "self-protection", "terminal_only": True,
+     "pattern": B + r"(?:agentsitter|(?:agent[-_])?babysitter)(?:\.exe)?\s+auto\b(?!\s+status\b)"},
     {"id": "governance-env", "lane": 3, "category": "self-protection",
      "pattern": r"(?:^|[\s;&|(])(?:export\s+|set\s+)?(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI)\s*=|\$env:(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI)\s*=|\b(?:unset|env\s+-u)\s+(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|CLAUDECODE|GEMINI_CLI)\b"},
     {"id": "governance-files", "lane": 3, "category": "self-protection",
@@ -124,11 +126,23 @@ BUILTIN_RULES = [
 PACKAGE_DIR = Path(__file__).resolve().parent
 
 
+def _path_spellings(path):
+    """How a shell command may write `path`, lower-cased (raw and realpath)."""
+    out = set()
+    for candidate in (Path(path), Path(os.path.realpath(str(path)))):
+        text = candidate.as_posix().lower().rstrip("/")
+        if not text:
+            continue
+        out.add(text)
+        drive = re.match(r"^([a-z]):/(.*)", text)
+        if drive:
+            out.add(f"/{drive.group(1)}/{drive.group(2)}")
+    return out
+
+
 def _package_spellings():
     """How a shell command may write the path of this package, lower-cased."""
-    text = PACKAGE_DIR.as_posix().lower()
-    drive = re.match(r"^([a-z]):/", text)
-    return {text, f"/{drive.group(1)}/{text[3:]}"} if drive else {text}
+    return _path_spellings(PACKAGE_DIR)
 
 
 DELETE_WORDS = {"rm", "rmdir", "unlink", "shred", "del", "erase", "rd", "remove-item", "ri"}
@@ -161,6 +175,7 @@ class Match:
     seat: Optional[str] = None
     git_hook: Optional[str] = None
     reason: Optional[str] = None
+    terminal_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -340,15 +355,15 @@ def _only_local(text):
     return bool(urls) and all(LOCAL_URL.match(url) for url in urls)
 
 
-def project_root(cwd):
+def project_root(cwd, timeout=10):
     """The git toplevel containing cwd, or cwd itself outside a repository."""
     try:
         done = subprocess.run(
             ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, timeout=timeout,
         )
         if done.returncode == 0 and done.stdout.strip():
-            return Path(done.stdout.strip())
+            return Path(done.stdout.decode("utf-8", "replace").strip())
     except (OSError, subprocess.SubprocessError):
         pass
     return Path(cwd)
@@ -435,10 +450,79 @@ def _deletion_targets(word, args, piped):
     return None
 
 
-def classify(command, cwd, cfg):
+def _strip_matching_quotes(token):
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
+        return token[1:-1]
+    return token
+
+
+def _state_path_candidates(segment):
+    """Extract path-like token candidates from a shell segment, keeping redirect targets."""
+    try:
+        raw = shlex.split(segment, posix=False)
+    except ValueError:
+        raw = segment.split()
+    candidates = []
+    for token in raw:
+        stripped = re.sub(r"^(?:\d*|&)[<>]{1,3}\|?", "", token)
+        if not stripped:
+            continue
+        cleaned = _strip_matching_quotes(stripped)
+        if not cleaned:
+            continue
+        if cleaned.startswith("-"):
+            bound = re.match(r"^--[\w-]+=(.+)$", cleaned) or re.match(r"^-[A-Za-z][\w-]*[:=](.+)$", cleaned)
+            if not bound:
+                continue
+            cleaned = _strip_matching_quotes(bound.group(1))
+            if not cleaned:
+                continue
+        elif ASSIGNMENT.match(cleaned):
+            cleaned = _strip_matching_quotes(cleaned.split("=", 1)[1])
+            if not cleaned:
+                continue
+        candidates.append(cleaned)
+        if "," in cleaned and not cleaned.startswith("{"):
+            for part in cleaned.split(","):
+                part = _strip_matching_quotes(part.strip())
+                if part:
+                    candidates.append(part)
+    return candidates
+
+
+def _resolve_candidate(token, cwd, env):
+    if "\0" in token:
+        return None
+    cleaned = token
+    if cleaned == "~" or cleaned.startswith("~/") or cleaned.startswith("~\\"):
+        home_dir = str(config_mod.home(env))
+        cleaned = home_dir if cleaned == "~" else os.path.join(home_dir, cleaned[2:])
+    if os.name == "nt":
+        drive = re.match(r"^/([a-zA-Z])(/|$)", cleaned)
+        if drive:
+            cleaned = f"{drive.group(1)}:/{cleaned[3:]}"
+    try:
+        is_abs = os.path.isabs(cleaned) or (os.name == "nt" and bool(re.match(r"^[A-Za-z]:[\\/]", cleaned)))
+        full = cleaned if is_abs else os.path.join(str(cwd), cleaned)
+        return os.path.realpath(full)
+    except (OSError, ValueError):
+        return None
+
+
+def _segment_targets_state(segment, cwd, state_root_path, env):
+    for token in _state_path_candidates(segment):
+        resolved = _resolve_candidate(token, cwd, env)
+        if resolved and _is_under(resolved, state_root_path, strict=False):
+            return True
+    return False
+
+
+def classify(command, cwd, cfg, env=None):
     """Classify one shell command line. Returns a Classification."""
     rules, disabled = active_rules(cfg)
     autonomous = cfg.get("git", {}).get("autonomous_feature_branch", False) and "git-allowlist" not in disabled
+    state_root_path = config_mod.state_root(env)
+    state_spellings = _path_spellings(state_root_path)
     matches, chdir_seen, root = [], False, None
     for segment in split_segments(strip_heredocs(command)):
         forms = [segment]
@@ -454,15 +538,21 @@ def classify(command, cwd, cfg):
                 if rule.get("local_only") and _only_local(text):
                     continue
                 matches.append(Match(rule["id"], rule["lane"], rule.get("category", "custom"),
-                                     segment, rule.get("seat"), rule.get("git_hook")))
+                                     segment, rule.get("seat"), rule.get("git_hook"),
+                                     terminal_only=bool(rule.get("terminal_only"))))
                 break
         slashed = segment.replace("\\", "/")
+        lowered_forms = (slashed.lower(), normalized.replace("\\", "/").lower())
         if "protected-path" not in disabled and any(
                 re.search(pattern, slashed, re.IGNORECASE) for pattern in cfg["protected_paths"]):
             matches.append(Match("protected-path", 3, "self-protection", segment))
         if "governance-code" not in disabled and any(
-                spelling in slashed.lower() for spelling in _package_spellings()):
+                spelling in form for spelling in _package_spellings() for form in lowered_forms):
             matches.append(Match("governance-code", 3, "self-protection", segment))
+        if "governance-state" not in disabled and (
+                any(spelling in form for spelling in state_spellings for form in lowered_forms)
+                or _segment_targets_state(segment, cwd, state_root_path, env)):
+            matches.append(Match("governance-state", 3, "self-protection", segment))
         if autonomous:
             reason = gitallow.violation(segment, cfg) or gitallow.git_dir_write(segment)
             if reason:

@@ -144,10 +144,13 @@ of them are lane 3 by design when an agent tries them.
    into Claude Code's settings or a trusted Codex project's `.codex/hooks.json`.
    In Codex, review and trust the hook in `/hooks`. The example runs
    `agentsitter hook agent` for shell calls, Claude Code file-edit tools,
-   Codex `apply_patch` calls, and `Stop`. A Codex patch checks each file header
-   and both sides of a move. At `Stop`, an uncovered change set asks the agent
-   to consult, or to report the blocker if the consult budget is exhausted.
-   The continuation can then finish without another `Stop` prompt.
+   Codex `apply_patch` calls, `AskUserQuestion`, and `Stop`. A Codex patch
+   checks each file header and both sides of a move. If you customize
+   `auto.question_tools` in `config.json`, keep the `PreToolUse` matcher in
+   your harness settings synchronized so the hook is invoked for those tools.
+   At `Stop`, an uncovered change set asks the agent to consult, or to report
+   the blocker if the consult budget is exhausted. The continuation can then
+   finish without another `Stop` prompt.
 
 7. Give the agent `skill/SKILL.md`, which tells it how to behave under these lanes.
 
@@ -368,6 +371,72 @@ protection on: it is the only control that does not depend on this machine.
 the repository: without `pre-commit` no commit is waived, and without
 `pre-push` no push is.
 
+## Autonomous continuation mode (opt-in)
+
+By default the `Stop` hook only checks the working tree once per stop. If you
+want an agent to keep working through a checklist plan (or until a time limit)
+without pausing on routine clarifying questions or early stops, enable
+autonomous continuation from your own terminal:
+
+```sh
+# Bound to a markdown checklist plan in the repository:
+agentsitter auto on --plan docs/plan.md
+
+# Ad-hoc mode (no plan file; --ttl in seconds is required):
+agentsitter auto on --ttl 3600
+
+# Inspect or turn off:
+agentsitter auto status
+agentsitter auto off
+```
+
+`agentsitter auto on` and `agentsitter auto off` are terminal-only (exit 22 if
+run inside an agent session or without a TTY). The `governance-auto` rule also
+blocks agents from invoking `agentsitter auto` mutations in shell commands
+without opening an approval request, while leaving `agentsitter auto status`
+(and `--json`) lane 1 so the agent can check status.
+
+How it works:
+
+- **Session binding:** the first `PreToolUse` or `Stop` hook event after
+  `agentsitter auto on` binds `auto.json` to that `session_id`. Once bound,
+  other, empty, missing or non-string `session_id` payloads see autonomous mode
+  as off.
+- **Question tools:** when `auto.block_ask_user` is true (unless overridden by
+  `--allow-ask-user`), `PreToolUse` blocks `AskUserQuestion` (and any tool in
+  `auto.question_tools`) with exit 2 and records only the tool name and input
+  SHA-256 in the audit ledger, never raw question text. Keep your harness
+  `PreToolUse` matcher synchronized with `auto.question_tools` (see
+  `examples/agent-hook-settings.json`).
+- **Bound plan mode (`--plan`):** parses markdown checklists (`- [ ]`, `* [ ]`,
+  `+ [ ]`, `1. [ ]`) outside fenced code blocks (`` ``` `` and `~~~`). At
+  `Stop`, unchecked tasks nudge the agent back to work (exit 2), report any
+  missing or altered initial tasks, and allow stopping only once all unblocked
+  tasks are checked off (or tagged with a verified `BLOCKED_LANE_3(<id>)`) and
+  the checkpoint passes. If commits were made after `auto on`, the final
+  checkpoint also checks the cumulative diff against `start_head`.
+- **Verified `BLOCKED_LANE_3(<id>)` blockers:** when an agent hits a real Lane 3
+  gate, it can finish remaining unblocked tasks and tag the blocked task with
+  `BLOCKED_LANE_3(<request_id>)`. The `Stop` hook accepts the tag only when
+  `<request_id>` was genuinely opened during the active `auto` run
+  (`requested_at >= enabled_at`, recorded in `opened_requests`), is still
+  unapproved and unspent, and is not reused across multiple tasks. Fake, stale,
+  unrecorded, approved, spent or duplicate tags are treated as unblocked.
+- **Ad-hoc mode (no `--plan`):** requires an explicit `--ttl`. `Stop` runs the
+  checkpoint (blocking if a consult or budget-exhausted report is needed) and
+  keeps `auto` active until TTL expiry or `agentsitter auto off`.
+- **Circuit breakers and safe degradation:** `auto` disables itself and exits 0
+  on TTL expiry, `max_nudges`, `max_stalled_nudges` (detected via a workspace,
+  plan, consult-count and blocker fingerprint), `max_question_blocks`, a
+  repeated `BUDGET_EXHAUSTED` checkpoint (`budget_blocked` persists after the
+  first block), repeated `CheckpointError` failures, or corrupt `auto.json`. An
+  `activation_id` generation guard prevents stale hook snapshots from
+  resurrecting a disabled run.
+- **Git worktrees:** state is keyed by `project_root` (each repository or git
+  worktree's toplevel path). A linked worktree (for example under `.worktrees/`)
+  has its own `auto.json` separate from the main checkout, so run
+  `agentsitter auto on|off|status` from inside the target worktree.
+
 ## Command reference
 
 | Command | What it does |
@@ -381,7 +450,10 @@ the repository: without `pre-commit` no commit is waived, and without
 | `agentsitter approve REQUEST_ID [--key PATH]` | Approver only. Show the request and sign it after a `y`. The key defaults to `approver.signing_key`. |
 | `agentsitter budget reset` | Reset the consult budget window. This is itself lane 3 and needs an approval. |
 | `agentsitter install-hooks [--repo DIR] [--force]` | Install the `pre-commit`, `pre-merge-commit`, `pre-push` and `pre-rebase` hooks. |
-| `agentsitter status` | Show the builder family, consults used, installed hooks, whether autonomous feature-branch git is on (with a warning if its hooks are missing), the trust anchor and pending requests. |
+| `agentsitter auto on [--plan FILE] [--ttl SEC] [--max-nudges N] [--max-stalled N] [--max-question-blocks N] [--allow-ask-user]` | Approver only. Enable bounded autonomous continuation for the current project/worktree. `--ttl` is required when `--plan` is omitted. |
+| `agentsitter auto off` | Approver only. Disable autonomous continuation for the current project/worktree. |
+| `agentsitter auto status [--json]` | Show autonomous continuation state, mode, session binding, counters and remaining TTL. Lane 1 (safe in agent sessions). |
+| `agentsitter status` | Show the builder family, consults used, installed hooks, autonomous feature-branch git and continuation status, the trust anchor and pending requests. |
 | `agentsitter hook agent` | Entry point for the agent harness. Reads the hook JSON on stdin. Any internal error blocks the tool call. |
 | `agentsitter hook git NAME ...` | Entry point for the installed git hooks. |
 
@@ -426,7 +498,7 @@ Codes from `agentsitter` commands (`agentsitter/codes.py`):
 | 14 | The builder's model family cannot be established |
 | 20 | Lane 3: a signed human approval is required |
 | 21 | The approval on file is not valid (expired, badly signed, or for another action) |
-| 22 | The approve command refused to sign |
+| 22 | The `approve` or `auto on`/`off` command refused (agent session, non-TTY, or not signed) |
 
 The agent-harness hook itself exits 0 (allow) or 2 (block). A git hook exits
 with the agentsitter code, and git reports the hook as failed.
@@ -480,6 +552,15 @@ working tree all day. Unknown top-level keys are an error.
 | `git.protected_branches` | `["main", "master"]` | Branches that always need an approval. Compared as full refs, ignoring case; wildcards allowed. The default branch named by `origin/HEAD` is protected as well. Must not be empty. |
 | `git.allowed_remotes` | `["origin"]` | Remote names a feature branch may be pushed to without an approval. Plain names only, never URLs. Must not be empty. |
 | `git.max_file_bytes` | `5242880` | A pushed file larger than this needs an approval. A positive integer. |
+| `auto.max_nudges` | `10` | Maximum `Stop` nudges per activation (1..100). |
+| `auto.max_stalled_nudges` | `2` | Consecutive unchanged-fingerprint `Stop` nudges before tripping the stall breaker (1..20). |
+| `auto.max_question_blocks` | `5` | Maximum blocked `question_tools` calls before disabling `auto` (1..50). |
+| `auto.default_ttl_seconds` | `28800` | Default activation lifetime in seconds when `--plan` is given and `--ttl` is omitted (1..`max_ttl_seconds`). |
+| `auto.max_ttl_seconds` | `604800` | Upper bound on activation lifetime in seconds (1..604800, 7 days). |
+| `auto.block_ask_user` | `true` | Block `question_tools` during an active run unless `--allow-ask-user` is passed. |
+| `auto.question_tools` | `["AskUserQuestion"]` | Tool names intercepted by `PreToolUse` during `auto` (non-empty strings; cannot overlap shell or edit tools). Keep the harness `PreToolUse` matcher in sync. |
+| `auto.plan_must_be_in_repo` | `true` | Require `--plan` files to reside inside the repository root without symbolic links or reparse points. |
+| `auto.hook_timeout_seconds` | `15` | Shared deadline in seconds for fingerprint and checkpoint work inside `Stop` (1..60). |
 | `bash` | `null` | Path to a POSIX bash for the wrappers when `AGENTSITTER_BASH` is not set. |
 
 Environment variables are listed in `.env.example`.
@@ -548,6 +629,32 @@ Read this before you rely on it.
   and `~/.local/state/agentsitter`). The harness hook gates the agent's
   edits and commands that touch them, but an agent without the harness hook
   could alter them.
+- Autonomous continuation (`agentsitter auto`) is also a cooperative-agent
+  tripwire, not a confinement boundary:
+  - Question blocking only fires for tools included in both
+    `auto.question_tools` and your harness `PreToolUse` matcher.
+  - With `auto.plan_must_be_in_repo: true`, the agent can edit the plan file
+    itself and check off (`- [x]`) or rewrite tasks; initial task hashes detect
+    missing or altered tasks as a warning, not a proof of completion.
+  - `BLOCKED_LANE_3(<id>)` proves that an unapproved request was genuinely
+    opened during the current activation, not that the task text accurately
+    describes that request.
+  - `auto on`/`off` is heuristically human-only (TTY + session marker check +
+    `governance-auto` shell rule, not cryptographically signed); its impact is
+    limited to nudges and question blocking and never waives Lane 2 or Lane 3.
+  - `session_id` isolation trusts the `session_id` supplied by the harness on
+    hook payloads; the first hook event in a project binds `session_id`
+    (including parallel or advisor sessions, failing safe to `auto` off for other
+    sessions).
+  - `git_hook` requests do not carry `session_id`, so a Lane 3 request opened by
+    a git hook is recorded in `opened_requests` without session filtering.
+  - All `auto` circuit breakers and error paths (`max_nudges`,
+    `max_stalled_nudges`, `max_question_blocks`, TTL, corrupt `auto.json`,
+    `CheckpointError`) disable `auto` and fall back to the normal `Stop`
+    checkpoint when `stop_hook_active` is false (and allow stopping when
+    `stop_hook_active` is true so a session cannot be trapped in a loop).
+  - State is keyed per `project_root` (including each linked git worktree), so
+    an activation in the main checkout does not govern a worktree or vice versa.
 - The terminal check and the real passphrase prompt in `agentsitter approve`
   cannot be exercised by the automated tests. They were checked by hand once,
   on Windows 11 with OpenSSH for Windows 9.5 in PowerShell: the prompt was

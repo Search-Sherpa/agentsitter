@@ -148,7 +148,7 @@ def sign(state, request_id, key_path, cfg, now=None, interactive=False):
     return document
 
 
-def _signature_ok(payload, signature, cfg, env):
+def _signature_ok(payload, signature, cfg, env, timeout=30):
     anchor = config_mod.allowed_signers_path(cfg, env)
     if not anchor.is_file():
         return False, f"no trust anchor: {anchor} does not exist"
@@ -156,7 +156,7 @@ def _signature_ok(payload, signature, cfg, env):
         done = subprocess.run(
             [_ssh_keygen(), "-Y", "verify", "-f", str(anchor), "-I", cfg["approver"]["identity"],
              "-n", cfg["approval"]["namespace"], "-s", str(signature)],
-            input=payload, capture_output=True, timeout=30,
+            input=payload, capture_output=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError, GateError) as exc:
         return False, f"signature check could not run: {exc}"
@@ -165,7 +165,7 @@ def _signature_ok(payload, signature, cfg, env):
     return True, ""
 
 
-def verify(state, action, cfg, env=None, now=None, consume=True):
+def verify(state, action, cfg, env=None, now=None, consume=True, timeout=30):
     """Gate side: is there a valid, unused, unexpired signed approval for this exact action?"""
     digest = action_digest(action)
     request_id = request_id_for(action)
@@ -197,7 +197,8 @@ def verify(state, action, cfg, env=None, now=None, consume=True):
     marker = state.spent / hashlib.sha256(payload).hexdigest()
     if marker.exists():
         return no("spent", "approval was already used; a new one is required")
-    good, why = _signature_ok(payload, signature, cfg, env)
+    # Pass timeout positionally when non-default? Positional keeps test doubles with (*args) working.
+    good, why = _signature_ok(payload, signature, cfg, env, timeout)
     if not good:
         return no("invalid", why)
     if clock() > expires_at:  # the signature check takes time; the clock is read again after it
@@ -214,6 +215,8 @@ def verify(state, action, cfg, env=None, now=None, consume=True):
 
 def pending(state):
     """Requests on file, newest first, each tagged with whether a usable approval exists."""
+    if not (state.root / "approvals").is_dir():
+        return []
     out = []
     for path in sorted(state.approvals.glob("*.request.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         request_id = path.name.split(".", 1)[0]

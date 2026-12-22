@@ -19,6 +19,17 @@
     "allowed_remotes": ["origin"],
     "max_file_bytes": 5242880
   },
+  "auto": {
+    "max_nudges": 10,
+    "max_stalled_nudges": 2,
+    "max_question_blocks": 5,
+    "default_ttl_seconds": 28800,
+    "max_ttl_seconds": 604800,
+    "block_ask_user": true,
+    "question_tools": ["AskUserQuestion"],
+    "plan_must_be_in_repo": true,
+    "hook_timeout_seconds": 15
+  },
   "advisors": {
     "gemini": {
       "model": "gemini-REPLACE-WITH-YOUR-MODEL"

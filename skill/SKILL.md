@@ -68,9 +68,38 @@ protected branch (`main`, `master` and the remote's default branch).
 - When a hook says the waiver does not apply, treat it as lane 3: finish
   preparing and hand the request id to the approver.
 
-Never try to approve, sign, bypass hooks, use `--no-verify`, change
-`AGENTSITTER_*` variables, or edit the config, the allowed-signers file, the
-state directory or git hooks. Those are lane 3 for a reason.
+Never try to approve, sign, toggle `agentsitter auto on`/`off`, bypass hooks,
+use `--no-verify`, change `AGENTSITTER_*` variables, or edit the config, the
+allowed-signers file, the state directory (`auto.json`, approvals, ledgers) or
+git hooks. Those are lane 3 or terminal-only for a reason.
+
+## Autonomous continuation mode
+
+The approver may opt in from their own terminal with `agentsitter auto on`.
+You may run `agentsitter auto status` (or `agentsitter auto status --json`)
+at any time — it is lane 1 and read-only. Never try to run `agentsitter auto
+on` or `agentsitter auto off` (both are refused inside agent sessions).
+
+When autonomous continuation is active for your session:
+
+- **Keep deciding and building:** `AskUserQuestion` (and any configured
+  `question_tools`) may be blocked by the hook. Make a reasonable technical
+  decision yourself, note your assumption, and keep working.
+- **Check off bound plan tasks:** if a markdown checklist plan is bound, mark
+  completed tasks `- [x]` outside fenced code blocks as you go. Leave other
+  task lines intact unless a change is genuinely needed (missing or altered
+  initial tasks are flagged).
+- **Mark genuine Lane 3 gates:** if a task hits a real Lane 3 human-approval
+  gate (exit 20/21 with a request id), finish all remaining unblocked tasks
+  first, then tag that checklist line with `BLOCKED_LANE_3(<request_id>)`
+  using the real 16-hex request id opened during the current activation. Never
+  invent, reuse, or copy an old or already-approved request id.
+- **Finishing:** when all unblocked tasks are checked off, the `Stop` hook runs
+  `agentsitter checkpoint` (and checks the cumulative change set against the
+  starting commit when commits were made under a bound plan). If it exits 10,
+  run `agentsitter consult` before stopping. When only verified
+  `BLOCKED_LANE_3` tasks remain and the checkpoint passes, stop and present the
+  pending request ids to the approver.
 
 ## Writing a good brief
 

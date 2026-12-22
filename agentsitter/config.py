@@ -14,6 +14,8 @@ from pathlib import Path
 FAMILIES = ("claude", "gemini", "codex", "grok")
 SEATS = ("architecture", "ux", "code", "tiebreak")
 SYSTEM_TEMP = "<system-temp>"
+SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
+EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"})
 
 DEFAULTS = {
     # Who signs approvals. `identity` is the principal in the allowed-signers file.
@@ -96,6 +98,18 @@ DEFAULTS = {
         "protected_branches": ["main", "master"],
         "allowed_remotes": ["origin"],
         "max_file_bytes": 5242880,
+    },
+    # Opt-in autonomous continuation loop (off until `agentsitter auto on`).
+    "auto": {
+        "max_nudges": 10,
+        "max_stalled_nudges": 2,
+        "max_question_blocks": 5,
+        "default_ttl_seconds": 28800,
+        "max_ttl_seconds": 604800,
+        "block_ask_user": True,
+        "question_tools": ["AskUserQuestion"],
+        "plan_must_be_in_repo": True,
+        "hook_timeout_seconds": 15,
     },
     # Regular expressions for paths (with forward slashes) that are lane 3 to edit
     # or to name in a shell command, on top of the config, the trust anchor, the
@@ -181,6 +195,42 @@ def validate_git(section):
             raise ConfigError(f"git.protected_branches entry {name!r} is not a branch name or pattern")
 
 
+def _check_auto_int(section, key, minimum, maximum):
+    value = section[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum or value > maximum:
+        raise ConfigError(f"auto.{key} must be an integer between {minimum} and {maximum}")
+
+
+def validate_auto(section):
+    """The auto section fails closed: a wrong shape is an error, never a silent default."""
+    if not isinstance(section, dict):
+        raise ConfigError("auto must be an object")
+    unknown = set(section) - set(DEFAULTS["auto"])
+    if unknown:
+        raise ConfigError(f"unknown auto keys: {', '.join(sorted(map(str, unknown)))}")
+    missing = set(DEFAULTS["auto"]) - set(section)
+    if missing:
+        raise ConfigError(f"missing auto keys: {', '.join(sorted(missing))}")
+    _check_auto_int(section, "max_nudges", 1, 100)
+    _check_auto_int(section, "max_stalled_nudges", 1, 20)
+    _check_auto_int(section, "max_question_blocks", 1, 50)
+    _check_auto_int(section, "max_ttl_seconds", 1, 604800)
+    _check_auto_int(section, "default_ttl_seconds", 1, section["max_ttl_seconds"])
+    _check_auto_int(section, "hook_timeout_seconds", 1, 60)
+    for key in ("block_ask_user", "plan_must_be_in_repo"):
+        if not isinstance(section[key], bool):
+            raise ConfigError(f"auto.{key} must be true or false")
+    tools = section["question_tools"]
+    if not isinstance(tools, list):
+        raise ConfigError("auto.question_tools must be a list of non-empty strings")
+    reserved = SHELL_TOOLS | EDIT_TOOLS
+    for name in tools:
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise ConfigError(f"auto.question_tools holds an empty or badly spaced entry: {name!r}")
+        if name in reserved:
+            raise ConfigError(f"auto.question_tools cannot overlap governed tools: {name!r}")
+
+
 def validate(cfg):
     unknown = set(cfg) - set(DEFAULTS)
     if unknown:
@@ -207,6 +257,7 @@ def validate(cfg):
             if advisor == builder:
                 raise ConfigError(f"seats.{builder}.{seat} routes a builder to its own family")
     validate_git(cfg["git"])
+    validate_auto(cfg["auto"])
     if not isinstance(cfg["protected_paths"], list):
         raise ConfigError("protected_paths must be a list of regular expressions")
     for pattern in cfg["protected_paths"]:
