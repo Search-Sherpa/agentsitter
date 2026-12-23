@@ -6,6 +6,11 @@ any release may change behaviour.
 
 ## Unreleased
 
+- Setting `AGENTSITTER_LINT_BANNED` or `AGENTSITTER_LINT_BANNED_FILE` for the
+  clean-room test no longer needs a signed approval. Nothing in the package
+  reads them by default. Every other `AGENTSITTER_*` and `BABYSITTER_*`
+  variable stays lane 3, and so does any lane 3 command on the same line.
+
 Opt-in bounded autonomous continuation (`agentsitter auto`), off by default.
 
 - New `agentsitter auto on|off|status` subcommands and `auto` config section

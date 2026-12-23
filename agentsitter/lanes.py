@@ -35,6 +35,9 @@ URL = re.compile(r"https?://[^\s'\"<>|;&)]+", re.IGNORECASE)
 LOCAL_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:[/?#]|$)", re.IGNORECASE)
 WRITE_VERB = r"['\"]?(?:POST|PUT|PATCH|DELETE)"
 NOT_TEMPLATE = r"(?!\.(?:example|sample|template|dist))"
+# A variable that can steer the gate or a consult: every one of ours but the clean-room word list.
+# Rules match in any case; the exemption holds only for the exact upper-case names.
+STEERING_VAR = r"(?:AGENTSITTER_(?!(?-i:LINT_BANNED(?:_FILE)?)(?!\w))|BABYSITTER_)\w+"
 
 BUILTIN_RULES = [
     # ---- lane 3: git history -------------------------------------------------
@@ -108,8 +111,11 @@ BUILTIN_RULES = [
      "pattern": B + r"(?:agentsitter|(?:agent[-_])?babysitter)(?:\.exe)?\s+approve\b|" + B + r"ssh-keygen(?:\.exe)?\b.*\s-Y\s+sign\b"},
     {"id": "governance-auto", "lane": 3, "category": "self-protection", "terminal_only": True,
      "pattern": B + r"(?:agentsitter|(?:agent[-_])?babysitter)(?:\.exe)?\s+auto\b(?!\s+status\b)"},
+    # The two LINT_BANNED names only hand a word list to tests/test_clean_room.py. Nothing
+    # in this package reads them by default, so STEERING_VAR leaves them out.
+    # Unsetting stays gated for every name: only the first name after `unset` is read.
     {"id": "governance-env", "lane": 3, "category": "self-protection",
-     "pattern": r"(?:^|[\s;&|(])(?:export\s+|set\s+)?(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI)\s*=|\$env:(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI)\s*=|\b(?:unset|env\s+-u)\s+(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|CLAUDECODE|GEMINI_CLI)\b"},
+     "pattern": r"(?:^|[\s;&|(])(?:export\s+|set\s+)?(?:" + STEERING_VAR + r"|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI)\s*=|\$env:(?:" + STEERING_VAR + r"|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI)\s*=|\b(?:unset|env\s+-u)\s+(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|CLAUDECODE|GEMINI_CLI)\b"},
     {"id": "governance-files", "lane": 3, "category": "self-protection",
      "pattern": r"core\.hooksPath|\.git[/\\]hooks|allowed_signers|(?:\.config|\.local[/\\]state)[/\\](?:agentsitter|agent-babysitter)"},
     # ---- lane 2: decisions worth a second opinion -------------------------------
