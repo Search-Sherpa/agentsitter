@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 
-from agentsitter import config, consult, hooks as hooks_mod, lanes
+from agentsitter import config, consult, hooks as hooks_mod, lanes, manifest
 
 from .helpers import REPO_ROOT
 
@@ -42,6 +42,19 @@ class ExampleHookSettingsTest(unittest.TestCase):
         self.assertEqual(pre["hooks"][0]["command"], "agentsitter hook agent")
         [stop] = hooks["Stop"]
         self.assertEqual(stop["hooks"][0]["command"], "agentsitter hook agent")
+
+
+class ExampleTasksTest(unittest.TestCase):
+    def test_the_example_manifest_is_a_valid_three_task_graph(self):
+        for autonomous in (False, True):
+            with self.subTest(autonomous=autonomous), tempfile.TemporaryDirectory() as tmp:
+                cfg = config.defaults()
+                cfg["git"]["autonomous_feature_branch"] = autonomous
+                found = manifest.load_manifest(REPO_ROOT / "examples" / "tasks.example.json", tmp, cfg)
+                ids = [task["id"] for task in found["tasks"]]
+                self.assertEqual(len(ids), 3)
+                self.assertEqual(manifest.downstream_dependents(found["tasks"], ids[0]), ids[1:])
+                self.assertEqual(manifest.next_runnable_task(found["tasks"], {})["id"], ids[0])
 
 
 if __name__ == "__main__":

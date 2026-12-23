@@ -1,0 +1,34 @@
+{
+  "v": 1,
+  "name": "Example overnight run",
+  "base_branch": "main",
+  "verify_timeout_seconds": 300,
+  "tasks": [
+    {
+      "id": "add-parser",
+      "title": "Add a parser for the settings file",
+      "prompt": "Add a parser for the settings file in src/settings.py. Reject unknown keys. Cover valid and invalid input with unit tests.",
+      "verify": ["python -m unittest discover -s tests -t ."]
+    },
+    {
+      "id": "use-parser",
+      "title": "Read settings through the new parser",
+      "prompt": "Replace the ad hoc settings lookups with the parser added in the previous task. Keep the public behaviour the same.",
+      "depends_on": ["add-parser"],
+      "verify": [
+        "python -m unittest discover -s tests -t .",
+        "python -m compileall -q src"
+      ],
+      "seat": "code",
+      "max_retries": 1
+    },
+    {
+      "id": "document-settings",
+      "title": "Document the settings file",
+      "prompt": "Describe every setting, its type and its default in docs/settings.md, with one complete example.",
+      "depends_on": ["add-parser", "use-parser"],
+      "verify": ["git diff --check HEAD"],
+      "seat": "ux"
+    }
+  ]
+}
