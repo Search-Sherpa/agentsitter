@@ -85,9 +85,38 @@ def base_env(tmp, config=None, family="claude", stub_mode="verdict"):
 
 
 def cli(args, env, cwd, stdin=None):
-    """Run the agentsitter CLI as a subprocess. Returns CompletedProcess."""
+    """Run the agentsitter CLI as a subprocess. Returns CompletedProcess.
+
+    `stdin` is text sent through a pipe. Without it stdin is the null device, never
+    the test runner's own stdin: that is a pipe in CI and a terminal on a desk.
+    """
+    source = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
     return subprocess.run([sys.executable, "-m", "agentsitter", *args],
-                          capture_output=True, text=True, env=env, cwd=str(cwd), input=stdin)
+                          capture_output=True, text=True, env=env, cwd=str(cwd), **source)
+
+
+# Runs the CLI with the console's own input as stdin, in a console nobody sees.
+_CONSOLE_LAUNCHER = """
+import subprocess, sys
+with open("CONIN$") as console:
+    sys.exit(subprocess.run([sys.executable, "-m", "agentsitter", *sys.argv[1:]], stdin=console).returncode)
+"""
+
+
+def cli_at_terminal(args, env, cwd):
+    """Like cli, but stdin is a real terminal: a Windows console or a POSIX pty."""
+    if os.name == "nt":
+        return subprocess.run([sys.executable, "-c", _CONSOLE_LAUNCHER, *args],
+                              capture_output=True, text=True, env=env, cwd=str(cwd),
+                              stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+    import pty
+    master, slave = pty.openpty()
+    try:
+        return subprocess.run([sys.executable, "-m", "agentsitter", *args],
+                              capture_output=True, text=True, env=env, cwd=str(cwd), stdin=slave)
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 def cli_bytes(args, env, cwd):

@@ -184,38 +184,48 @@ class AutoConfigTest(unittest.TestCase):
 class AutoCliAndSelfProtectionTest(AutoTestBase):
     def test_auto_on_and_off_refused_under_session_markers_and_non_tty(self):
         cases = (
-            ("CLAUDECODE", {"CLAUDECODE": "1"}),
-            ("ADVISOR_DEPTH", {"ADVISOR_DEPTH": "1"}),
-            ("stdin is not a terminal", {}),
+            ("CLAUDECODE", {"CLAUDECODE": "1"}, None),
+            ("ADVISOR_DEPTH", {"ADVISOR_DEPTH": "1"}, None),
+            ("stdin is not a terminal", {}, None),  # the null device: NUL on Windows
+            ("stdin is not a terminal", {}, ""),  # a pipe
         )
-        for expected_fragment, extra_env in cases:
+        for expected_fragment, extra_env, stdin in cases:
             for action_args in (["auto", "on", "--ttl", "60"], ["auto", "off"]):
-                with self.subTest(reason=expected_fragment, action=action_args):
+                with self.subTest(reason=expected_fragment, action=action_args,
+                                  stdin="null device" if stdin is None else "pipe"):
                     env = dict(self.env)
                     env.update(extra_env)
-                    done = self.cli(*action_args, env=env)
+                    done = self.cli(*action_args, env=env, stdin=stdin)
                     self.assertEqual(done.returncode, codes.APPROVE_REFUSED, done.stderr)
                     self.assertIn(expected_fragment, done.stderr)
+                    self.assertFalse((self.state.root / "auto.json").exists())
 
     def test_auto_on_and_off_succeed_with_tty_and_no_markers(self):
-        fake_stdin = mock.Mock()
-        fake_stdin.isatty.return_value = True
-        clean_env = {k: v for k, v in self.env.items() if k not in ("CLAUDECODE", "ADVISOR_DEPTH", "GEMINI_CLI")}
-        with mock.patch.dict(os.environ, clean_env, clear=True), \
-                mock.patch("os.getcwd", return_value=str(self.repo)), \
-                mock.patch.object(cli.sys, "stdin", fake_stdin), \
-                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-            code_on = cli.main(["auto", "on", "--ttl", "120"])
-            self.assertEqual(code_on, codes.OK)
-            self.assertIn("Autonomous continuation enabled", out.getvalue())
+        done = helpers.cli_at_terminal(["auto", "on", "--ttl", "120"], self.env, self.repo)
+        self.assertEqual(done.returncode, codes.OK, done.stderr)
+        self.assertIn("Autonomous continuation enabled", done.stdout)
 
-        with mock.patch.dict(os.environ, clean_env, clear=True), \
-                mock.patch("os.getcwd", return_value=str(self.repo)), \
-                mock.patch.object(cli.sys, "stdin", fake_stdin), \
-                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-            code_off = cli.main(["auto", "off"])
-            self.assertEqual(code_off, codes.OK)
-            self.assertIn("Autonomous continuation disabled", out.getvalue())
+        done = helpers.cli_at_terminal(["auto", "off"], self.env, self.repo)
+        self.assertEqual(done.returncode, codes.OK, done.stderr)
+        self.assertIn("Autonomous continuation disabled", done.stdout)
+
+    def test_a_stdin_that_cannot_be_checked_is_not_a_terminal(self):
+        cfg = config.defaults()
+        closed = io.StringIO()
+        closed.close()
+        unreadable = mock.Mock()
+        unreadable.isatty.side_effect = OSError("bad handle")
+        cases = {"missing": None, "closed": closed, "unreadable": unreadable}
+        if os.name == "nt":
+            # Claims to be a terminal, but has no handle to ask the console about.
+            no_handle = mock.Mock()
+            no_handle.isatty.return_value = True
+            no_handle.fileno.side_effect = OSError("no handle")
+            cases["no handle"] = no_handle
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for name, stdin in cases.items():
+                with self.subTest(stdin=name), mock.patch.object(cli.sys, "stdin", stdin):
+                    self.assertEqual(cli._agent_session_reason(cfg), "stdin is not a terminal")
 
     def test_auto_status_and_json_work_inside_agent_sessions(self):
         agent_env = dict(self.env, CLAUDECODE="1", ADVISOR_DEPTH="1")
