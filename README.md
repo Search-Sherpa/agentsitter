@@ -431,13 +431,14 @@ How it works:
   block until an ad-hoc checkpoint passes), or corrupt `auto.json`. The stalled
   count rises on each stop where the workspace, plan, consult-count and blocker
   fingerprint is unchanged, or where the fingerprint or the checkpoint cannot be
-  computed; in ad-hoc mode a passing checkpoint resets it. A failed checkpoint (`CheckpointError`) therefore nudges
-  the agent first (exit 2) and disables `auto` only when the count reaches
-  `max_stalled_nudges`. Before releasing on `max_nudges` or a stall, commits made
-  since `start_head` get one last cumulative checkpoint, which can block once; if
-  that last checkpoint fails with an error, `auto` is released without another
-  nudge. An `activation_id` generation guard prevents stale hook snapshots from
-  resurrecting a disabled run.
+  computed; in ad-hoc mode a passing checkpoint resets it. A failed checkpoint
+  (`CheckpointError`) therefore nudges the agent first (exit 2). If it brings the
+  count to `max_stalled_nudges`, it disables `auto` directly. When `max_nudges` or
+  an unchanged or failed fingerprint trips the breaker instead, and `HEAD` has
+  moved since `start_head`, one last cumulative checkpoint runs before the
+  release. It can block once; if it fails with an error, `auto` is released
+  without another nudge. An `activation_id` generation guard prevents stale hook
+  snapshots from resurrecting a disabled run.
 - **Git worktrees:** state is keyed by `project_root` (each repository or git
   worktree's toplevel path). A linked worktree (for example under `.worktrees/`)
   has its own `auto.json` separate from the main checkout, so run

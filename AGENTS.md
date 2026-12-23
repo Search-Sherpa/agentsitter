@@ -75,7 +75,10 @@ Editing these is lane 3:
 Every commit and push is lane 3. If the approver has turned on
 `git.autonomous_feature_branch`, the installed git hooks waive the signed approval
 for a commit on a feature branch and for a non-force push of one to an allowed
-remote. Check with `agentsitter status`. While it is on, use plain forms:
+remote. The waiver never applies on a detached `HEAD`, while a merge is being
+concluded, to a push from a shallow repository or one that would also push
+submodules, or to a push that is not a scan-clean new branch or fast-forward.
+Check with `agentsitter status`. While it is on, use plain forms:
 
 - read-only commands such as `git status`, `git diff`, `git log`, `git show`;
 - `git add`, `git fetch`, `git checkout -b <new>`, `git switch -c <new>`;
@@ -83,14 +86,18 @@ remote. Check with `agentsitter status`. While it is on, use plain forms:
 
 These still need an approval:
 
-- a commit on or a push to a protected branch (`main`, `master` and the
-  default branch that `origin/HEAD` names, when it is set);
-- amend, merge, rebase, `git pull`, force pushes, tags and branch deletion;
+- a commit on or a push to a protected branch: any `git.protected_branches`
+  pattern (default `main` and `master`) or the default branch of an allowed
+  remote, when its `<remote>/HEAD` is set locally. Case is ignored;
+- amend, merge, rebase, `git pull`, force pushes and branch deletion;
+- creating, deleting or pushing a tag (listing tags is fine);
 - `git worktree add` and `git worktree remove`;
-- any option before the subcommand except `--no-pager`, `-P` and
-  `--no-optional-locks`, so no `git -C` or `git -c`;
-- `$`, a backtick or another shell rewrite in a git command, and git run through
-  another program such as `bash -c`;
+- any option before the subcommand, such as `git -C` or `git -c`. Only
+  `--no-pager`, `-P` and `--no-optional-locks` are accepted, and not on a commit
+  or push;
+- `$`, a backtick or another shell rewrite in a git command;
+- git run through another program, such as `bash -c` or `env`. Only the wrappers
+  `rtk` and `time` are recognized;
 - a push whose commits fail the secret and file-size scan.
 
 ## This repository is public

@@ -80,7 +80,7 @@
 <text x="1116" y="564" class="sans" font-size="16" font-weight="800" fill="#7F1D1D">Signed, Single-Use Terminal Human Approval</text>
 <text x="854" y="591" class="sans" font-size="12.0" font-weight="600" fill="#991B1B">Commits, pushes, merges, rebases, publishes, deploys, infra, HTTP writes, mail, secrets/.env, sudo, external deletes.</text>
 <text x="854" y="609" class="sans" font-size="12.0" font-weight="600" fill="#7F1D1D">Self-protected: ~/.config/agentsitter, allowed_signers, state, git hooks, .claude/settings(.local).json, pkg code.</text>
-<text x="854" y="627" class="sans" font-size="12.0" font-weight="600" fill="#047857">Opt-in autonomous_feature_branch: hooks waive signing for feature commits &amp; clean non-force pushes to allowed remotes.</text>
+<text x="854" y="627" class="sans" font-size="12.0" font-weight="600" fill="#047857">Opt-in feature-branch git: hooks can waive signing for feature commits &amp; clean non-force pushes to allowed remotes.</text>
 <rect x="854" y="638" width="682" height="76" rx="9" fill="#FFFFFF" stroke="#FCA5A5" stroke-width="1.3"/>
 <text x="870" y="660" class="mono" font-size="12.2" font-weight="700" fill="#991B1B">Approver in plain terminal: agentsitter approve &lt;request_id&gt;  (ssh-keygen -Y sign / verify)</text>
 <text x="870" y="681" class="sans" font-size="12.2" fill="#334155">Passphrase or hardware Ed25519 key; 900s default TTL; single-use spent markers; refuses agent/non-TTY sessions (exit 22).</text>
