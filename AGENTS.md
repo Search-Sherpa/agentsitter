@@ -11,7 +11,9 @@ procedure: exit codes, consults, approvals and autonomous continuation.
   decides, `hooks.py` holds the git and agent-harness hooks, `gate.py` handles
   signed approvals, `consult.py` runs advisors, `gitallow.py`, `gitpolicy.py` and
   `gitscan.py` cover feature-branch git, `auto.py` is autonomous continuation,
-  and `config.py` holds the defaults.
+  `manifest.py` validates the task manifest, `report.py` writes the handoff
+  report, `display.py` makes untrusted text safe to show, and `config.py` holds
+  the defaults.
 - `agentsitter/advisors/`: shell wrappers for the advisor CLIs.
 - `skill/SKILL.md`: the procedure for agents in governed sessions.
 - `examples/`: agent hook settings. `docs/`: the architecture diagram.
@@ -50,7 +52,9 @@ The highest lane found in a command wins.
 
 - Never run `agentsitter approve`, `agentsitter auto on` or `agentsitter auto off`.
   They belong to the human approver, in their own terminal.
-- Never set or change an `AGENTSITTER_*` variable.
+- Never set or change an `AGENTSITTER_*` variable. The only exceptions are
+  `AGENTSITTER_LINT_BANNED` and `AGENTSITTER_LINT_BANNED_FILE`, which only the
+  clean-room test reads.
 - Never use `--no-verify`.
 - Never work around a block by another route: no other tool, script, wrapper or
   subagent to get the same result. Finish what else you can, then report the

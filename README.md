@@ -708,7 +708,9 @@ AGENTSITTER_LINT_BANNED_FILE=/path/to/terms.txt python -m unittest tests.test_cl
 
 The file holds one term per line. Matching ignores case. A file named
 `.lint-banned.local` at the repository root is ignored by git and skipped by
-the scan, so you can keep a local list there.
+the scan, so you can keep a local list there. The clean-room test loads that
+file automatically, from this checkout or, in a linked worktree, from the
+primary checkout, and it names a private term in a finding only by its number.
 
 ## Licence
 

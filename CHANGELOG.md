@@ -24,6 +24,10 @@ Documentation.
   clean-room test no longer needs a signed approval. Nothing in the package
   reads them by default. Every other `AGENTSITTER_*` and `BABYSITTER_*`
   variable stays lane 3, and so does any lane 3 command on the same line.
+- `tests/test_clean_room.py` loads `.lint-banned.local` automatically, also
+  from the primary checkout of a linked worktree. It says so on stderr when no
+  private list was applied, fails when a named list cannot be read, and reports
+  a private term by its number, never by its text.
 
 Opt-in bounded autonomous continuation (`agentsitter auto`), off by default.
 
