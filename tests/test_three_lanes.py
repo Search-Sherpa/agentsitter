@@ -692,9 +692,13 @@ class SelfApprovalIsRefused(Governed):
 
     def test_approve_refuses_without_a_terminal(self):
         request_id = self.pending_id()
-        done = self.cli("approve", request_id, "--key", str(self.key), stdin="y\n")
-        self.assertEqual(done.returncode, codes.APPROVE_REFUSED, done.stderr)
-        self.assertEqual(self.signatures(), [])
+        # None is the null device: NUL on Windows, where isatty() alone calls it a terminal.
+        for name, stdin in (("pipe", "y\n"), ("null device", None)):
+            with self.subTest(stdin=name):
+                done = self.cli("approve", request_id, "--key", str(self.key), stdin=stdin)
+                self.assertEqual(done.returncode, codes.APPROVE_REFUSED, done.stderr)
+                self.assertIn("stdin is not a terminal", done.stderr)
+                self.assertEqual(self.signatures(), [])
 
 
 class ApproverSignsAfterConfirming(Governed):

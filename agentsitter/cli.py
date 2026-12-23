@@ -142,6 +142,27 @@ def cmd_requests(args):
     return codes.OK
 
 
+def _stdin_is_terminal():
+    """Whether stdin is a terminal. Anything that cannot be checked is not one."""
+    try:
+        if not sys.stdin.isatty():
+            return False
+        if os.name != "nt":
+            return True
+        # On Windows isatty() is true for every character device, NUL included.
+        # Only a console has a console mode.
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        get_console_mode = ctypes.WinDLL("kernel32").GetConsoleMode
+        get_console_mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        get_console_mode.restype = wintypes.BOOL
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        return bool(get_console_mode(handle, ctypes.byref(wintypes.DWORD())))
+    except Exception:  # fail closed: no stdin, a closed one, or no answer from the console
+        return False
+
+
 def _agent_session_reason(cfg):
     try:
         depth = int(os.environ.get("ADVISOR_DEPTH", "0") or "0")
@@ -152,11 +173,7 @@ def _agent_session_reason(cfg):
     markers = [name for name in cfg["family_markers"] if os.environ.get(name)]
     if markers:
         return f"agent session marker {', '.join(sorted(markers))} is set"
-    try:
-        tty = sys.stdin is not None and sys.stdin.isatty()
-    except (AttributeError, ValueError):
-        tty = False
-    if not tty:
+    if not _stdin_is_terminal():
         return "stdin is not a terminal"
     return ""
 
