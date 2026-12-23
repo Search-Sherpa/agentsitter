@@ -346,6 +346,14 @@ the graft file switched off, refuse a shallow repository, and refuse a push when
 which git reads as true) would push submodules as well, which `pre-push` cannot
 see. A merge state or any other fact the hook cannot read is a refusal.
 
+With autonomous feature branches enabled, a new task checkout can use
+`git worktree add --no-track -b docs/topic .worktrees/topic origin/main`.
+The destination must be a single named directory under `.worktrees/` or
+`.claude/worktrees/`. Use a fresh, unprotected branch with `-b`. The
+`--no-track` flag is optional. The base may be omitted, HEAD, main, master,
+or main or master on an allowed remote. Force, reset, removal, move and
+prune still need approval.
+
 Two fixes apply with the setting off as well, because they are plain bugs: a
 global option whose value holds a quote, a space or a backslash escape
 (`git -c k="a b" push ...`, `git -c k=a\ b push ...`) or that older rules did not know (`--attr-source`) no longer hides the

@@ -833,6 +833,20 @@ class HarnessSideRulesTest(Fixture):
         info, code = self.check("echo x > .git/refs/remotes/origin/fake")
         self.assertEqual(code, codes.APPROVAL_REQUIRED, info)
 
+    def test_new_task_worktrees(self):
+        for args in ("add --no-track -b docs/topic .worktrees/topic origin/main",
+                     "add -b fix/task .claude/worktrees/task HEAD",
+                     "add -b feat/task .worktrees/task"):
+            cmd = 'cd "other" && git worktree ' + args
+            self.assertEqual(lanes.classify(cmd, str(self.repo), self.cfg).lane, 1, cmd)
+        for args in ("add -B feat/task .worktrees/task", "add --force -b foo .worktrees/task",
+                     "add -b MAIN .worktrees/task", "add -b feat/task .worktrees/../x",
+                     "add -b feat/task ../other", "add -b feat/task .worktrees/task --force",
+                     "add -b feat/task .worktrees/task untrusted/main", "remove .worktrees/task",
+                     "move a b", "prune", "repair", "add .worktrees/task main"):
+            cmd = "git worktree " + args
+            self.assertEqual(lanes.classify(cmd, str(self.repo), self.cfg).lane, 3, cmd)
+
     def test_everything_outside_the_allowlist_is_lane_3(self):
         # Round-four review findings and other forms the allowlist does not name, with a reason each.
         cases = {
