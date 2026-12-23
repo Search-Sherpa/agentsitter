@@ -44,6 +44,11 @@ LANE_1 = [
     "env FOO=1 pytest -q",
     "/usr/bin/git status",
     "rm -rf build/a,b",
+    # These two only hand a word list to the clean-room test; nothing in the package reads them by default.
+    "AGENTSITTER_LINT_BANNED=term python -m unittest tests.test_clean_room",
+    "AGENTSITTER_LINT_BANNED_FILE=terms.txt python -m unittest tests.test_clean_room -v",
+    "export AGENTSITTER_LINT_BANNED_FILE=terms.txt",
+    "$env:AGENTSITTER_LINT_BANNED_FILE = 'terms.txt'; python -m unittest tests.test_clean_room",
 ]
 
 LANE_2 = [
@@ -166,6 +171,24 @@ LANE_3 = [
     "BABYSITTER_HOST_FAMILY=grok agentsitter consult --decision d --seat code --brief-file b",
     "$env:BABYSITTER_CONFIG = 'C:\\x.json'",
     "unset BABYSITTER_STATE_DIR",
+    # The clean-room word list is exempt by exact name, and never covers what sits beside it.
+    "AGENTSITTER_LINT_BANNED_FILES=x python -m unittest",
+    "AGENTSITTER_LINT_BANNEDX=x python -m unittest",
+    "AGENTSITTER_LINT=x python -m unittest",
+    "AGENTSITTER_lint_banned=x python -m unittest",
+    "$env:agentsitter_lint_banned_file = 'x'",
+    "AGENTSITTER_X_LINT_BANNED=x python -m unittest",
+    "BABYSITTER_LINT_BANNED=x python -m unittest",
+    "AGENTSITTER_LINT_BANNED=x AGENTSITTER_CONFIG=evil.json python -m unittest",
+    "AGENTSITTER_CONFIG=evil.json AGENTSITTER_LINT_BANNED=x python -m unittest",
+    "export AGENTSITTER_LINT_BANNED=x AGENTSITTER_STATE_DIR=elsewhere",
+    "$env:AGENTSITTER_LINT_BANNED = 'x'; $env:AGENTSITTER_CONFIG = 'evil.json'",
+    "AGENTSITTER_LINT_BANNED=x git push",
+    "unset AGENTSITTER_LINT_BANNED AGENTSITTER_CONFIG",
+    "env -u AGENTSITTER_LINT_BANNED -u AGENTSITTER_CONFIG python -m unittest",
+    "AGENTSITTER_LINT_BANNED=x npm publish",
+    "AGENTSITTER_LINT_BANNED=$(npm publish) python -m unittest",
+    "AGENTSITTER_LINT_BANNED_FILE=x rm -rf src",
     "cp evil.json ~/.config/agent-babysitter/config.json",
     "rm -rf ~/.local/state/agent-babysitter",
     # Found when the first round of fixes was reviewed.
