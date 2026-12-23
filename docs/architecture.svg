@@ -10,34 +10,36 @@
 </style>
 <rect x="0" y="0" width="1600" height="1020" rx="20" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
 <rect x="12" y="12" width="1576" height="996" rx="16" fill="url(#pub-grid)" fill-opacity="0.55"/>
-<rect x="44" y="34" width="386" height="28" rx="7" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
-<text x="237" y="52" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#1D4ED8">MIT LICENSE  |  ALPHA 0.2.1  |  A TRIPWIRE, NOT A SANDBOX</text>
+<rect x="44" y="34" width="422" height="28" rx="7" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
+<text x="255" y="52" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#1D4ED8">MIT LICENSE  |  ALPHA 0.3.0.dev0  |  A TRIPWIRE, NOT A SANDBOX</text>
 <text x="44" y="98" class="sans" font-size="31" font-weight="800" fill="#0F172A">Agentsitter: Three-Lane Governance Architecture</text>
 <text x="44" y="126" class="sans" font-size="15.5" font-weight="500" fill="#475569">Standard-library Python 3.9+ CLI, harness hooks, and git hooks sorting agent actions before they land.</text>
 <rect x="44" y="156" width="410" height="572" rx="16" fill="#F8FAFC" stroke="#94A3B8" stroke-width="2"/>
 <text x="66" y="188" class="mono" font-size="12" font-weight="800" fill="#2563EB">1. SESSION &amp; ENFORCEMENT BOUNDARIES</text>
 <rect x="64" y="204" width="370" height="148" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
 <text x="82" y="230" class="sans" font-size="16" font-weight="800" fill="#0F172A">Coding Agent Session</text>
-<text x="82" y="252" class="sans" font-size="12.5" font-weight="600" fill="#334155">Behavior: 78-line skill/SKILL.md</text>
+<text x="82" y="252" class="sans" font-size="12.5" font-weight="600" fill="#334155">Behavior: skill/SKILL.md</text>
 <text x="82" y="274" class="mono" font-size="11.5" font-weight="700" fill="#1E293B">AGENTSITTER_HOST_FAMILY</text>
 <text x="82" y="294" class="sans" font-size="12" fill="#475569">+ family_markers (CLAUDECODE, GEMINI_CLI)</text>
 <text x="82" y="314" class="sans" font-size="12" fill="#B91C1C">Fails closed (exit 14) if unknown or conflicting</text>
 <text x="82" y="336" class="mono" font-size="11" fill="#64748B">Config: ~/.config/agentsitter/config.json</text>
-<rect x="64" y="368" width="370" height="106" rx="12" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.6"/>
-<text x="82" y="394" class="mono" font-size="12" font-weight="800" fill="#1D4ED8">LAYER A: HARNESS HOOK (agentsitter hook agent)</text>
-<text x="82" y="416" class="sans" font-size="12.5" fill="#1E293B">PreToolUse: Bash, PowerShell, Write, Edit,</text>
-<text x="82" y="435" class="sans" font-size="12.5" fill="#1E293B">MultiEdit, NotebookEdit (exit 0 allow / 2 block)</text>
-<text x="82" y="456" class="sans" font-size="12.5" fill="#475569">Stop hook: runs checkpoint on uncommitted diff</text>
-<rect x="64" y="488" width="370" height="110" rx="12" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.6"/>
-<text x="82" y="514" class="mono" font-size="12" font-weight="800" fill="#0F172A">LAYER B: GIT HOOKS (python -I -S shims)</text>
-<text x="82" y="536" class="sans" font-size="12.5" fill="#1E293B">pre-commit, pre-merge-commit, pre-push, pre-rebase</text>
-<text x="82" y="556" class="sans" font-size="12.5" fill="#475569">-I -S ignores work-tree imports &amp; site-packages;</text>
-<text x="82" y="576" class="sans" font-size="12.5" fill="#475569">loads recorded package path only</text>
-<rect x="64" y="612" width="370" height="98" rx="12" fill="#FFFFFF" stroke="#475569" stroke-width="1.6"/>
-<text x="82" y="638" class="mono" font-size="12" font-weight="800" fill="#334155">LAYER C: CLI GATES (run / check / checkpoint)</text>
-<text x="82" y="660" class="sans" font-size="12.5" fill="#1E293B">agentsitter classify -- &lt;cmd&gt;  (read-only preview)</text>
-<text x="82" y="680" class="sans" font-size="12.5" fill="#1E293B">agentsitter run -- &lt;cmd&gt;  |  agentsitter checkpoint</text>
-<text x="82" y="698" class="sans" font-size="11.5" fill="#64748B">Opt-in when harness hook is absent</text>
+<rect x="64" y="364" width="370" height="138" rx="12" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.6"/>
+<text x="82" y="388" class="mono" font-size="12" font-weight="800" fill="#1D4ED8">LAYER A: HARNESS HOOK (agentsitter hook agent)</text>
+<text x="82" y="410" class="sans" font-size="12.5" fill="#1E293B">PreToolUse (exit 0 allow / 2 block): Bash, PowerShell,</text>
+<text x="82" y="429" class="sans" font-size="12.5" fill="#1E293B">Write, Edit, MultiEdit, NotebookEdit, apply_patch,</text>
+<text x="82" y="448" class="sans" font-size="12.5" fill="#1E293B">AskUserQuestion. Stop: checkpoint on uncommitted diff.</text>
+<text x="82" y="470" class="sans" font-size="12" fill="#475569">Opt-in auto (human-enabled): blocks questions by default,</text>
+<text x="82" y="488" class="sans" font-size="12" fill="#475569">nudges Stop while unblocked tasks remain, up to a limit</text>
+<rect x="64" y="512" width="370" height="98" rx="12" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.6"/>
+<text x="82" y="536" class="mono" font-size="12" font-weight="800" fill="#0F172A">LAYER B: GIT HOOKS (python -I -S shims)</text>
+<text x="82" y="558" class="sans" font-size="12.5" fill="#1E293B">pre-commit, pre-merge-commit, pre-push, pre-rebase</text>
+<text x="82" y="577" class="sans" font-size="12.5" fill="#475569">-I -S ignores work-tree imports &amp; site-packages;</text>
+<text x="82" y="596" class="sans" font-size="12.5" fill="#475569">loads recorded package path only</text>
+<rect x="64" y="620" width="370" height="96" rx="12" fill="#FFFFFF" stroke="#475569" stroke-width="1.6"/>
+<text x="82" y="644" class="mono" font-size="12" font-weight="800" fill="#334155">LAYER C: CLI GATES (run / check / checkpoint)</text>
+<text x="82" y="665" class="sans" font-size="12.5" fill="#1E293B">agentsitter classify -- &lt;cmd&gt;  (read-only preview)</text>
+<text x="82" y="684" class="sans" font-size="12.5" fill="#1E293B">agentsitter run -- &lt;cmd&gt;  |  agentsitter checkpoint</text>
+<text x="82" y="702" class="sans" font-size="11.5" fill="#64748B">Opt-in when harness hook is absent</text>
 <line x1="454" y1="442" x2="508" y2="442" stroke="#1E293B" stroke-width="3"/>
 <polygon points="508,434 522,442 508,450" fill="#1E293B"/>
 <rect x="524" y="316" width="236" height="252" rx="16" fill="#FEFCE8" stroke="#CA8A04" stroke-width="2.4"/>
@@ -76,12 +78,13 @@
 <rect x="854" y="546" width="246" height="26" rx="6" fill="#DC2626"/>
 <text x="977" y="563" text-anchor="middle" class="mono" font-size="11.5" font-weight="800" fill="#FFFFFF">LANE 3: HARD GATE (EXIT 20 / 21)</text>
 <text x="1116" y="564" class="sans" font-size="16" font-weight="800" fill="#7F1D1D">Signed, Single-Use Terminal Human Approval</text>
-<text x="854" y="592" class="sans" font-size="12.0" font-weight="600" fill="#991B1B">Commits, pushes, merges, rebases, publishes, deploys, infra, HTTP writes, mail, secrets/.env, sudo, external deletes.</text>
-<text x="854" y="614" class="sans" font-size="12.0" font-weight="600" fill="#7F1D1D">Self-protected: ~/.config/agentsitter, allowed_signers, state, git hooks, .claude/settings(.local).json, pkg code.</text>
-<rect x="854" y="632" width="682" height="78" rx="9" fill="#FFFFFF" stroke="#FCA5A5" stroke-width="1.3"/>
-<text x="870" y="656" class="mono" font-size="12.2" font-weight="700" fill="#991B1B">Approver in plain terminal: agentsitter approve &lt;request_id&gt;  (ssh-keygen -Y sign / verify)</text>
-<text x="870" y="677" class="sans" font-size="12.2" fill="#334155">Passphrase or hardware Ed25519 key; 900s default TTL; single-use spent markers; refuses agent/non-TTY sessions (exit 22).</text>
-<text x="870" y="696" class="sans" font-size="12.2" font-weight="700" fill="#B91C1C">An advisor verdict never unlocks Lane 3. Gate trusts allowed_signers public key only.</text>
+<text x="854" y="591" class="sans" font-size="12.0" font-weight="600" fill="#991B1B">Commits, pushes, merges, rebases, publishes, deploys, infra, HTTP writes, mail, secrets/.env, sudo, external deletes.</text>
+<text x="854" y="609" class="sans" font-size="12.0" font-weight="600" fill="#7F1D1D">Self-protected: ~/.config/agentsitter, allowed_signers, state, git hooks, .claude/settings(.local).json, pkg code.</text>
+<text x="854" y="627" class="sans" font-size="12.0" font-weight="600" fill="#047857">Opt-in feature-branch git: hooks can waive signing for feature commits &amp; clean non-force pushes to allowed remotes.</text>
+<rect x="854" y="638" width="682" height="76" rx="9" fill="#FFFFFF" stroke="#FCA5A5" stroke-width="1.3"/>
+<text x="870" y="660" class="mono" font-size="12.2" font-weight="700" fill="#991B1B">Approver in plain terminal: agentsitter approve &lt;request_id&gt;  (ssh-keygen -Y sign / verify)</text>
+<text x="870" y="681" class="sans" font-size="12.2" fill="#334155">Passphrase or hardware Ed25519 key; 900s default TTL; single-use spent markers; refuses agent/non-TTY sessions (exit 22).</text>
+<text x="870" y="700" class="sans" font-size="12.2" font-weight="700" fill="#B91C1C">An advisor verdict never unlocks Lane 3. Gate trusts allowed_signers public key only.</text>
 <rect x="44" y="750" width="760" height="232" rx="16" fill="#FFFFFF" stroke="#334155" stroke-width="1.8"/>
 <text x="66" y="780" class="mono" font-size="12" font-weight="800" fill="#0F172A">4. DEFAULT 4x4 SEATS (16 ACTIVE ASSIGNMENTS / 12 CROSS-FAMILY PAIRS + 4 BLOCKED)</text>
 <text x="66" y="808" class="mono" font-size="11" font-weight="800" fill="#475569">Builder</text>
@@ -147,5 +150,5 @@
 <line x1="848" y1="898" x2="1534" y2="898" stroke="#334155" stroke-width="1"/>
 <text x="848" y="922" class="sans" font-size="12.2" font-weight="600" fill="#FDE68A">Alpha limits: runs with your user permissions; script/Makefile indirection can evade rules;</text>
 <text x="848" y="942" class="sans" font-size="12.2" fill="#94A3B8">reading files (including unencrypted keys) is not gated; lane 2 is advice, not a gate.</text>
-<text x="848" y="962" class="mono" font-size="11.2" fill="#38BDF8">169 tests / 10 CI cells green (a352d68) | passphrase approve checked on Win11 PS + OpenSSH 9.5 (0.1.0 only)</text>
+<text x="848" y="962" class="mono" font-size="11.2" fill="#38BDF8">CI: Linux, macOS, Windows | passphrase approve checked by hand on Win11 PS + OpenSSH 9.5 (0.1.0 only)</text>
 </svg>

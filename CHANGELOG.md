@@ -4,7 +4,21 @@ All notable changes to this project are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/). While the version is below 1.0,
 any release may change behaviour.
 
-## Unreleased
+## 0.3.0.dev0 (unreleased)
+
+Development version, not a release. It holds what is on `main` since 0.2.1.
+
+Documentation.
+
+- New `AGENTS.md` with the working rules for coding agents in this repository.
+  `CLAUDE.md` and `GEMINI.md` only point to it.
+- `README.md` now says when a failed checkpoint disables `auto`: it raises the
+  stalled count and nudges first, and disables `auto` only at
+  `max_stalled_nudges`. An error in the last checkpoint before a release does not
+  nudge again.
+- `docs/architecture.svg` shows `apply_patch`, `AskUserQuestion`, autonomous
+  feature-branch git and `auto`, and no longer states a line count, a test count
+  or a commit.
 
 - Setting `AGENTSITTER_LINT_BANNED` or `AGENTSITTER_LINT_BANNED_FILE` for the
   clean-room test no longer needs a signed approval. Nothing in the package
@@ -38,9 +52,9 @@ Opt-in bounded autonomous continuation (`agentsitter auto`), off by default.
   explicit `--ttl`.
 - Circuit breakers (`max_nudges`, `max_stalled_nudges` fingerprint,
   `max_question_blocks`, TTL expiry, persistent `budget_blocked`, bounded
-  `CheckpointError`, corrupt `auto.json` recovery, and `activation_id`
-  generation guards) degrade safely to exit 0. Legacy `Stop` behaviour when
-  `auto` is off is unchanged.
+  `CheckpointError` and corrupt `auto.json` recovery) disable `auto`, so a
+  session is not trapped. `activation_id` generation guards reject stale
+  updates. Legacy `Stop` behaviour when `auto` is off is unchanged.
 - `.gitignore` ignores `.worktrees/`, and `tests/test_clean_room.py` skips
   `.worktrees/` at the repository root.
 
