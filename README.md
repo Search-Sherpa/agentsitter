@@ -1,10 +1,10 @@
 # Agentsitter
 
-> **Alpha (0.2.1).** This is an early release. The automated tests pass on
-> Linux, macOS and Windows in CI. A real approval at a terminal, with a
-> passphrase-protected key, has been checked by hand on Windows 11 only, with
-> release 0.1.0 (named agent-babysitter; 0.2.0 renames it). It
-> reduces the chance that an agent takes an irreversible step unnoticed; it
+> **Alpha (0.3.0.dev0).** This is an unreleased development version; the latest
+> release is 0.2.1. The automated tests run on Linux, macOS and Windows in CI. A
+> real approval at a terminal, with a passphrase-protected key, has been checked
+> by hand on Windows 11 only, with release 0.1.0 (named agent-babysitter; 0.2.0
+> renames it). It reduces the chance that an agent takes an irreversible step unnoticed; it
 > is not a sandbox. Read [what it does not enforce](#what-this-does-and-does-not-enforce) first.
 
 Agentsitter puts three lanes of governance around an autonomous coding
@@ -425,12 +425,18 @@ How it works:
 - **Ad-hoc mode (no `--plan`):** requires an explicit `--ttl`. `Stop` runs the
   checkpoint (blocking if a consult or budget-exhausted report is needed) and
   keeps `auto` active until TTL expiry or `agentsitter auto off`.
-- **Circuit breakers and safe degradation:** `auto` disables itself and exits 0
-  on TTL expiry, `max_nudges`, `max_stalled_nudges` (detected via a workspace,
-  plan, consult-count and blocker fingerprint), `max_question_blocks`, a
-  repeated `BUDGET_EXHAUSTED` checkpoint (`budget_blocked` persists after the
-  first block), repeated `CheckpointError` failures, or corrupt `auto.json`. An
-  `activation_id` generation guard prevents stale hook snapshots from
+- **Circuit breakers and safe degradation:** `auto` disables itself on TTL
+  expiry, `max_nudges`, `max_stalled_nudges`, `max_question_blocks`, a repeated
+  `BUDGET_EXHAUSTED` checkpoint (`budget_blocked` persists after the first
+  block until an ad-hoc checkpoint passes), or corrupt `auto.json`. The stalled
+  count rises on each stop where the workspace, plan, consult-count and blocker
+  fingerprint is unchanged, or where the fingerprint or the checkpoint cannot be
+  computed; in ad-hoc mode a passing checkpoint resets it. A failed checkpoint (`CheckpointError`) therefore nudges
+  the agent first (exit 2) and disables `auto` only when the count reaches
+  `max_stalled_nudges`. Before releasing on `max_nudges` or a stall, commits made
+  since `start_head` get one last cumulative checkpoint, which can block once; if
+  that last checkpoint fails with an error, `auto` is released without another
+  nudge. An `activation_id` generation guard prevents stale hook snapshots from
   resurrecting a disabled run.
 - **Git worktrees:** state is keyed by `project_root` (each repository or git
   worktree's toplevel path). A linked worktree (for example under `.worktrees/`)
@@ -553,7 +559,7 @@ working tree all day. Unknown top-level keys are an error.
 | `git.allowed_remotes` | `["origin"]` | Remote names a feature branch may be pushed to without an approval. Plain names only, never URLs. Must not be empty. |
 | `git.max_file_bytes` | `5242880` | A pushed file larger than this needs an approval. A positive integer. |
 | `auto.max_nudges` | `10` | Maximum `Stop` nudges per activation (1..100). |
-| `auto.max_stalled_nudges` | `2` | Consecutive unchanged-fingerprint `Stop` nudges before tripping the stall breaker (1..20). |
+| `auto.max_stalled_nudges` | `2` | The stall breaker trips when this many consecutive stops show an unchanged fingerprint, or a fingerprint or checkpoint error (1..20). A passing ad-hoc checkpoint resets the count. |
 | `auto.max_question_blocks` | `5` | Maximum blocked `question_tools` calls before disabling `auto` (1..50). |
 | `auto.default_ttl_seconds` | `28800` | Default activation lifetime in seconds when `--plan` is given and `--ttl` is omitted (1..`max_ttl_seconds`). |
 | `auto.max_ttl_seconds` | `604800` | Upper bound on activation lifetime in seconds (1..604800, 7 days). |
@@ -648,11 +654,13 @@ Read this before you rely on it.
     sessions).
   - `git_hook` requests do not carry `session_id`, so a Lane 3 request opened by
     a git hook is recorded in `opened_requests` without session filtering.
-  - All `auto` circuit breakers and error paths (`max_nudges`,
-    `max_stalled_nudges`, `max_question_blocks`, TTL, corrupt `auto.json`,
-    `CheckpointError`) disable `auto` and fall back to the normal `Stop`
-    checkpoint when `stop_hook_active` is false (and allow stopping when
-    `stop_hook_active` is true so a session cannot be trapped in a loop).
+  - The `auto` circuit breakers (`max_nudges`, `max_stalled_nudges`,
+    `max_question_blocks`, TTL, corrupt `auto.json`) disable `auto`. A single
+    `CheckpointError` does not, unless it brings the stalled count to
+    `max_stalled_nudges` (default 2) or happens in the last checkpoint before a
+    release; otherwise it only nudges. Once `auto` is disabled, `Stop` falls back
+    to the normal checkpoint when `stop_hook_active` is false (and allows stopping
+    when `stop_hook_active` is true so a session cannot be trapped in a loop).
   - State is keyed per `project_root` (including each linked git worktree), so
     an activation in the main checkout does not govern a worktree or vice versa.
 - The terminal check and the real passphrase prompt in `agentsitter approve`

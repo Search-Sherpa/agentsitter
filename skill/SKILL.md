@@ -77,7 +77,7 @@ git hooks. Those are lane 3 or terminal-only for a reason.
 
 The approver may opt in from their own terminal with `agentsitter auto on`.
 You may run `agentsitter auto status` (or `agentsitter auto status --json`)
-at any time — it is lane 1 and read-only. Never try to run `agentsitter auto
+at any time. It is lane 1 and read-only. Never try to run `agentsitter auto
 on` or `agentsitter auto off` (both are refused inside agent sessions).
 
 When autonomous continuation is active for your session:
