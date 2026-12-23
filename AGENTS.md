@@ -75,8 +75,8 @@ Editing these is lane 3:
 Every commit and push is lane 3. If the approver has turned on
 `git.autonomous_feature_branch`, the installed git hooks waive the signed approval
 for a commit on a feature branch and for a non-force push of one to an allowed
-remote. The waiver never applies on a detached `HEAD`, while a merge is being
-concluded, to a push from a shallow repository or one that would also push
+remote. The waiver never applies to a commit on a detached `HEAD` or one that
+concludes a merge, to a push from a shallow repository or one that would also push
 submodules, or to a push that is not a scan-clean new branch or fast-forward.
 Check with `agentsitter status`. While it is on, use plain forms:
 
