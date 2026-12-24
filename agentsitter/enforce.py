@@ -75,7 +75,7 @@ def command_action(command, cwd):
             "cwd": _slash(cwd)}
 
 
-def approval_outcome(state, action, cfg, env, consume, lane, what, detail=None):
+def approval_outcome(state, action, cfg, env, consume, lane, what, detail=None, why=""):
     """Lane 3 for any action: approved, or a request opened with instructions."""
     verdict = gate.verify(state, action, cfg, env, consume=consume)
     if verdict.ok:
@@ -91,6 +91,8 @@ def approval_outcome(state, action, cfg, env, consume, lane, what, detail=None):
     message = (f"{lead} Request {request_id} is open. Ask the approver to run "
                f"`agentsitter approve {request_id}` in their own terminal, then retry the identical "
                "action. An advisor's opinion never substitutes for this approval.")
+    if why:
+        message += f" Matched: {why}."
     return Outcome(code, lane, status, message, request_id=request_id)
 
 
@@ -255,7 +257,8 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
                           "command directly without the `agentsitter run --` wrapper; the hook will then "
                           "open an approval request for it.")
     elif any(m.lane == 3 for m in live):
-        outcome = approval_outcome(state, action, cfg, env, consume, result.lane, shown)
+        why = sorted({m.rule_id + (f" ({m.reason})" if m.reason else "") for m in live if m.lane == 3})
+        outcome = approval_outcome(state, action, cfg, env, consume, result.lane, shown, why=redact(", ".join(why)))
     elif any(m.lane == 2 for m in live):
         seat = next(m.seat for m in live if m.lane == 2) or "code"
         outcome = consult_outcome(state, cfg, gate.action_digest(action), seat, result.lane, shown)

@@ -7,8 +7,8 @@ procedure: exit codes, consults, approvals and autonomous continuation.
 
 ## Layout
 
-- `agentsitter/`: the package. `lanes.py` classifies commands, `enforce.py`
-  decides, `hooks.py` holds the git and agent-harness hooks, `gate.py` handles
+- `agentsitter/`: the package. `lanes.py` classifies commands, `reading.py` names
+  the lines that can only read, `enforce.py` decides, `hooks.py` holds the git and agent-harness hooks, `gate.py` handles
   signed approvals, `consult.py` runs advisors, `gitallow.py`, `gitpolicy.py` and
   `gitscan.py` cover feature-branch git, `auto.py` is autonomous continuation,
   `manifest.py` validates the task manifest, `report.py` writes the handoff
@@ -99,7 +99,8 @@ git worktree add --no-track -b docs/topic .worktrees/topic origin/main
 ```
 
 The destination is one named directory under `.worktrees/` or
-`.claude/worktrees/`. The `--no-track` flag is optional. Omit the base or
+`.claude/worktrees/`, or its full path in this repository. The words may come in any
+order. The `--no-track` flag is optional. Omit the base or
 use `HEAD`, `main`, `master`, or main or master on an allowed remote. If
 the installed version is uncertain, use `agentsitter classify` on the exact
 command first. A lane 1 result needs no signature.
@@ -112,11 +113,13 @@ These still need an approval:
 - amend, merge, rebase, `git pull`, force pushes and branch deletion;
 - creating, deleting or pushing a tag (listing tags is fine);
 - other forms of `git worktree add`, plus worktree removal, move, prune and repair;
-- any option before the subcommand, such as `git -C` or `git -c`. Only
+- an option before the subcommand, such as `git -c`. `git -C <path>` is accepted
+  before a command that only reads and before `fetch`. Otherwise only
   `--no-pager`, `-P` and `--no-optional-locks` are accepted, and not on a commit
   or push;
 - `$`, a backtick or another shell rewrite in a git command;
-- git run through another program, such as `bash -c` or `env`. Only the wrappers
+- git run through another program, such as `bash -c` or `env` (except
+  `env -u GITHUB_TOKEN -u GH_TOKEN` before reading or `fetch`). Only the wrappers
   `rtk` and `time` are recognized;
 - a push whose commits fail the secret and file-size scan.
 

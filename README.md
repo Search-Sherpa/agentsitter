@@ -227,6 +227,28 @@ For lane 2 the agent sees, for example:
 `npm install left-pad` is lane 2 and needs one cross-family consult on record first. Write the question and its context to a brief file, then run: agentsitter consult --decision sha256:3d2f... --seat architecture --brief-file <file> and retry once you have weighed the verdict.
 ```
 
+### Lines that only read
+
+The rules match text, so words such as `npm publish` in a search, or the path of a
+protected file in a listing, would match as well. They are not asked about a command
+line that can only read. That is decided by an allowlist and for the whole line: every
+command on it must be known to only read (`ls`, `cat`, `grep`, `find` without actions,
+`sed -n '1,20p'`, `Get-Content`, reading git commands, ...), with no redirection to a
+file, no `$` or backtick outside single quotes and no other shell rewriting. One command
+that is not known, and the rules apply to the whole line as before.
+`agentsitter classify -- <command>` and `agentsitter check -- <command>` are questions
+about a command and are treated the same way.
+
+These hold for reading too:
+
+- the config and state folders, where the signing key and the approvals are: the names
+  in them may be listed, their content may not be read;
+- your own `rules.extra`, and paths you added to `protected_paths`;
+- while autonomous feature-branch git is on, git's own state files.
+
+A blocked command names the rules that matched, so that the part that needs the
+approval can be told from the rest.
+
 ## Autonomous feature-branch git (opt-in)
 
 By default every commit and push is lane 3. If you want an agent to commit and
@@ -312,12 +334,13 @@ else is lane 3.
 | Local files and index | `add`, `rm`, `mv`, `restore`, `format-patch` (not `apply`, which can write into `.git` with `--unsafe-paths`), `stash` (`push`, `list`, `show`, `apply`, `pop`), `clean -n`, and `reset` that only unstages (`git reset`, `git reset HEAD [paths]`, `git reset -- paths`) |
 | Branches | `branch` to list or to create a new branch, `checkout <branch>`, `checkout -b <new>`, `checkout -- <paths>`, `switch <branch>`, `switch -c <new>` |
 | Remotes and config | `fetch` without a refspec that writes a ref (not `pull`, which can fast-forward a protected local branch), `remote`, `remote -v`, `remote show`, `remote get-url`, reading `config`, and setting `user.name` or `user.email` |
+| Elsewhere | `git -C <path>` before one of the reading forms above or `fetch`, and `git --version` |
 | Commit | `commit` with `-m`, `-F`, `-a`, `-q`, `-v`, `-s`, `--allow-empty` and paths, left to the `pre-commit` hook. No `--amend`, `-n`, `--no-verify`, `-C` or `-c` |
 | Push | `push [-q] [-u] <allowed remote> <branch or src:dst>...`, left to the `pre-push` hook. No `+`, `--force`, `--tags`, `--all`, `--mirror`, `-o`, `--recurse-submodules` or `--exec` |
 
 These are lane 3 as well, because they hide what git will really run:
 
-- an option before the subcommand other than `--no-pager` (`-c`, `-C`,
+- an option before the subcommand other than `--no-pager` and a reading `-C` (`-c`,
   `--git-dir`, ...);
 - a line that a shell rewrites before git sees it: `$`, a backtick, `{a,b}`, a
   backslash before a space, a quote or another backslash, and a wildcard in an
@@ -326,7 +349,8 @@ These are lane 3 as well, because they hide what git will really run:
   beside a file named `-n`): an unquoted `*`, `?` or `[` at the start of a word
   or after a leading `-`. A `--` does not end this check, because it can be an
   option's value (`git commit -m -- ?n`), so `git add -- *` needs an approval too;
-- git run through another program (`bash -c`, `xargs`, `env`), except programs
+- git run through another program (`bash -c`, `xargs`, `env`), except `rtk proxy` and
+  `env -u GITHUB_TOKEN -u GH_TOKEN` before a reading form or `fetch`, and programs
   that only print text, such as `echo` and `grep`;
 - other commands that name, change into or write the git directory's state:
   `.git/HEAD`, `.git/MERGE_HEAD`, `.git/refs`, `.git/reftable`,
@@ -349,10 +373,12 @@ see. A merge state or any other fact the hook cannot read is a refusal.
 With autonomous feature branches enabled, a new task checkout can use
 `git worktree add --no-track -b docs/topic .worktrees/topic origin/main`.
 The destination must be a single named directory under `.worktrees/` or
-`.claude/worktrees/`. Use a fresh, unprotected branch with `-b`. The
-`--no-track` flag is optional. The base may be omitted, HEAD, main, master,
-or main or master on an allowed remote. Force, reset, removal, move and
-prune still need approval.
+`.claude/worktrees/`. It may be a full path when that folder is in this
+repository (the checkout the command runs in, or its main checkout) and the line
+does not change directory first. Use a fresh, unprotected branch with `-b`. The
+words may come in any order; `--no-track` and `-q` are optional. The base may be
+omitted, `HEAD`, `main`, `master`, or `main` or `master` on an allowed remote.
+Force, reset, removal, move and prune still need approval.
 
 Two fixes apply with the setting off as well, because they are plain bugs: a
 global option whose value holds a quote, a space or a backslash escape
