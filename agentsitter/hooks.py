@@ -50,9 +50,9 @@ def hooks_dir(repo):
     return Path(repo) / done.stdout.strip()
 
 
-def _hook_text(repo, name):
+def _hook_text(repo, name, directory=None):
     """The text of the hook git would run for this repository, or None."""
-    directory = hooks_dir(repo)
+    directory = directory or hooks_dir(repo)
     if directory is None:
         return None
     path = directory / name
@@ -76,6 +76,12 @@ def installed(repo, name):
     git command to the hook, so the comparison is with the whole text.
     """
     return _hook_text(repo, name) == shim(name)
+
+
+def all_installed(repo):
+    """The names of the hooks that are installed, as `installed` says, asking git only once."""
+    directory = hooks_dir(repo)
+    return [name for name in HOOK_NAMES if directory and _hook_text(repo, name, directory) == shim(name)]
 
 
 def stale(repo, name):

@@ -11,11 +11,19 @@ like all other state. It holds `manifest.locked.json` (the manifest as frozen at
 """
 
 import json
+import os
 import re
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
-from . import config, manifest as manifest_mod, state as state_mod
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+from . import config, manifest as manifest_mod, report, state as state_mod
 from .display import clean_text, describe_error
 
 RUN_ID_RE = re.compile(r"[0-9]{12}-[0-9a-f]{4}")
@@ -74,6 +82,50 @@ def _read(path, limit, what):
         return manifest_mod.read_regular_file(path, limit)
     except (OSError, ValueError) as exc:
         raise RunError(f"cannot read the {what}: {describe_error(exc)}") from None
+
+
+def write_atomically(path, payload):
+    """Replace a file in one step: a reader, or a stop at any moment, finds the old or the new bytes."""
+    path = Path(path)
+    fd, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        report._replace(temporary, str(path))  # it waits out a Windows program that holds the file open
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def save_run(run_dir, run):
+    write_atomically(Path(run_dir) / RUN_FILE, (json.dumps(run, indent=1, sort_keys=True) + "\n").encode("ascii"))
+
+
+@contextmanager
+def lock(root):
+    """The one lock of a repository's runs. The system drops it when the process ends, however it ends.
+
+    It covers all runs of the repository and not one, because each run checks that nobody else
+    changes the repository's refs and worktrees. It yields the open file: a child that inherits
+    it on POSIX keeps the lock, so nobody resumes a run while a builder of it is still writing.
+    """
+    Path(root).mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(Path(root) / "lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RunError("another supervised run of this repository is active, or a builder that one left "
+                           "behind is still working") from None
+        yield fd
+    finally:
+        os.close(fd)  # this also releases the lock
 
 
 def load_run(run_dir):

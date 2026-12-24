@@ -1,6 +1,7 @@
 """Command-line entry point: `python -m agentsitter <command> ...`."""
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -395,6 +396,30 @@ def cmd_report(args):
     return codes.OK
 
 
+def cmd_supervise(args):
+    cfg = config.load(os.environ)
+    refusal = _agent_session_reason(cfg)
+    if refusal:
+        return _fail(f"supervise refused: {refusal}. A supervised run is started, resumed and cleaned up by a "
+                     "human in their own terminal; nothing was done.", codes.APPROVE_REFUSED)
+    from . import supervise
+    given = {name for name in ("builder", "branch", "base", "worktree_root", "dry_run", "max_hours", "max_consults",
+                               "retry", "yes") if getattr(args, name) not in (None, False, [])}
+    allowed = ({"max_hours", "max_consults", "retry", "yes"} if args.resume else set() if args.cleanup
+               else {"builder", "branch", "base", "worktree_root", "dry_run", "max_hours", "max_consults", "yes"})
+    if given - allowed:
+        names = ", ".join("--" + name.replace("_", "-") for name in sorted(given - allowed))
+        raise UsageError(f"{names} cannot be used with --{'resume' if args.resume else 'cleanup' if args.cleanup else 'manifest'}")
+    cwd, out = os.getcwd(), functools.partial(print, flush=True)
+    if args.cleanup:
+        return supervise.cleanup(cwd, os.environ, args.cleanup, out=out)
+    if args.resume:
+        return supervise.resume(cwd, cfg, os.environ, args.resume, args.max_hours, args.max_consults,
+                                retry=args.retry, yes=args.yes, out=out)
+    return supervise.launch(cwd, cfg, os.environ, args.manifest, args.builder, args.branch, args.base, args.max_hours,
+                            args.max_consults, args.worktree_root, args.dry_run, args.yes, out=out)
+
+
 def cmd_hook(args):
     if args.hook_kind == "agent":
         try:
@@ -496,6 +521,23 @@ def build_parser():
     st_p = auto_sub.add_parser("status", help="show autonomous continuation status")
     st_p.add_argument("--json", action="store_true")
     st_p.set_defaults(func=cmd_auto)
+
+    p = sub.add_parser("supervise", help="(approver only) run a manifest of tasks unattended, or resume or clean up a run")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--manifest", metavar="PATH", help="start a run of the tasks in this file")
+    mode.add_argument("--resume", metavar="RUN_ID", help="go on with a run that has ended")
+    mode.add_argument("--cleanup", metavar="RUN_ID", help="remove the worktree of a run; everything else is kept")
+    p.add_argument("--builder", choices=config.FAMILIES, help="model family that does the work")
+    p.add_argument("--branch", metavar="NAME", help="new branch for the run (default: agentsitter/run-<run id>)")
+    p.add_argument("--base", metavar="REF", help="commit to start from (default: the manifest's base_branch, or HEAD)")
+    p.add_argument("--max-hours", type=float, metavar="HOURS")
+    p.add_argument("--max-consults", type=int, metavar="N", help="cap on all consults of the run")
+    p.add_argument("--worktree-root", metavar="PATH", help="folder for run worktrees, outside the repository")
+    p.add_argument("--retry", action="append", default=[], metavar="TASK_ID",
+                   help="with --resume: try a failed task again (may be repeated)")
+    p.add_argument("--dry-run", action="store_true", help="check everything and show the plan, then stop")
+    p.add_argument("--yes", action="store_true", help="do not ask before starting")
+    p.set_defaults(func=cmd_supervise)
 
     p = sub.add_parser("report", help="show what a supervised run finished, decided and left for you")
     p.add_argument("run_id", nargs="?", metavar="RUN_ID", help="default: the latest run of this repository")

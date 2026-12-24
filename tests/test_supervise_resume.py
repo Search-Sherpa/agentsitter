@@ -1,0 +1,560 @@
+"""Stopping a supervised run at any step and going on: no work is lost and none is accepted unreviewed."""
+
+import signal
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agentsitter import codes, enforce, engine, gate, runs, supervise
+
+from .supervised import APPROVE, CHANGES, Crash, Supervised, write
+
+ONE = ("t1", [], {})
+ESCALATE = "VERDICT: ESCALATE\n- Ask."
+STEPS = ("reset", "commit", "commit-tree", "update-ref")
+
+
+class ResumeCase(Supervised):
+    def parked(self, name="a.txt"):
+        """The content of `name` in every parked commit of the latest run."""
+        refs = self.git("for-each-ref", "--format=%(refname)", f"refs/agentsitter/parked/{self.run_id()}/").splitlines()
+        return [self.show(f"{ref}:{name}") for ref in refs]
+
+
+class CrashTest(ResumeCase):
+    """The process dies right before each step that changes something, one step at a time."""
+
+    def crash_at(self, number, review):
+        """Launch, and die before the number-th changing step. Returns what that was, or None."""
+        real_git, real_save, self.seen = engine.Engine._git_raw, engine.Engine.save, []
+        seen = self.seen
+
+        def step(what):
+            seen.append(what)
+            if len(seen) == number:
+                raise Crash(what)
+
+        def git(running, args, stdin=b""):
+            if args[0] in STEPS:
+                step(args[0])
+            return real_git(running, args, stdin)
+
+        def save(running):
+            step("save")
+            real_save(running)
+        self.sessions, self.reviews = [write("a.txt", "first\n")], [review]
+        with mock.patch.object(engine.Engine, "_git_raw", git), mock.patch.object(engine.Engine, "save", save):
+            try:
+                self.launch(self.manifest(ONE))
+            except Crash:
+                return seen[-1]
+        return None
+
+    def every_crash(self, review, start, stride=4):
+        number = start
+        while True:
+            self.briefs, self.prompts = [], []
+            kind = self.crash_at(number, review)
+            if kind is None:
+                break
+            with self.subTest(step=number, kind=kind):
+                built, reviewed = len(self.prompts), len(self.briefs)
+                accepted = self.statuses().get("t1") == "done"
+                self.assertEqual(self.completed(), ["t1"] if accepted else [])
+                if accepted:
+                    self.assertEqual(review, APPROVE)
+                self.sessions, self.reviews = [write("a.txt", "second\n")], [APPROVE]
+                self.resume()
+                status, content = self.statuses()["t1"], self.show(self.head() + ":a.txt")
+                self.assert_settled()
+                self.assertIn(status, ("done", "needs_review"))
+                self.assertEqual(self.completed(), ["t1"] if status == "done" else [], self.data()["attention"])
+                if status == "done":
+                    # What was accepted is what the last approval was given for.
+                    self.assertEqual(content, "first\n" if accepted else "second\n")
+                    self.assertIn("+" + content, self.briefs[-1])
+                else:
+                    self.assertEqual((review, content), (ESCALATE, ""))
+                if built and not accepted:
+                    self.assertIn("first\n", self.parked())
+                decisions = [record["decision"] for record in self.worktree_state().records("consults")]
+                self.assertEqual(len(decisions), len(set(decisions)), "an attempt number was used twice")
+                self.assertGreaterEqual(len(decisions), reviewed)
+            number += stride
+        self.assertGreater(number, 8)  # the scenario has more steps than that, so many were tried
+        if review == ESCALATE:
+            self.assertTrue({"save", *STEPS} <= set(self.seen), self.seen)
+
+    # In parts, so that they can run side by side.
+    def test_a_crash_on_the_way_to_parking_part_1(self):
+        self.every_crash(ESCALATE, 1)
+
+    def test_a_crash_on_the_way_to_parking_part_2(self):
+        self.every_crash(ESCALATE, 2)
+
+    def test_a_crash_on_the_way_to_parking_part_3(self):
+        self.every_crash(ESCALATE, 3)
+
+    def test_a_crash_on_the_way_to_parking_part_4(self):
+        self.every_crash(ESCALATE, 4)
+
+    def test_a_crash_on_the_way_to_acceptance(self):
+        """Up to the review the steps are the same as above, so only those after it are tried."""
+        self.assertIsNone(self.crash_at(99, APPROVE))
+        after_review = [number for number, what in enumerate(self.seen, 1) if what == "commit"][0] + 2
+        self.assertEqual(self.seen[after_review - 1:], ["update-ref", "save", "save", "save"])
+        self.every_crash(APPROVE, after_review, 1)
+
+    def test_a_crash_while_the_worktree_is_made(self):
+        real = supervise._change_worktrees
+
+        def dies_before(root, *args):
+            raise Crash()
+
+        def dies_after(root, *args):
+            real(root, *args)
+            raise Crash()
+
+        def dies_halfway(root, *args):
+            real(root, *args)
+            (self.worktree() / "README.md").unlink()
+            raise Crash()
+
+        def branch_only(root, *args):
+            self.git("branch", self.record()["run_branch"])
+            raise Crash()
+        for dies in (dies_before, dies_after, dies_halfway, branch_only):
+            with self.subTest(dies=dies.__name__):
+                with mock.patch.object(supervise, "_change_worktrees", dies), self.assertRaises(Crash):
+                    self.launch(self.manifest(ONE))
+                self.assertEqual(self.record()["status"], "creating")
+                self.sessions = [write("a.txt")]
+                self.assertEqual(self.resume(), codes.OK, self.printed)
+                self.assertEqual(self.completed(), ["t1"])
+
+    def test_a_branch_somebody_else_made_is_never_taken_over(self):
+        def ask(_):
+            self.git("branch", "mine")  # after the check, before the start
+            return "y"
+        with self.assertRaises(runs.RunError):
+            self.launch(self.manifest(ONE), branch="mine", yes=False, ask=ask)
+        with self.assertRaisesRegex(runs.RunError, "cannot tell whether it made it"):
+            self.resume()
+        self.assertEqual((self.git("rev-parse", "mine"), self.prompts), (self.git("rev-parse", "HEAD"), []))
+
+    def test_a_crash_while_the_builder_works(self):
+        def dies(worktree, **_):
+            write("a.txt", "first\n")(worktree)
+            raise Crash()
+        self.sessions = [dies]
+        with self.assertRaises(Crash):
+            self.launch(self.manifest(ONE))
+        self.assertEqual((self.statuses(), self.completed()), ({"t1": "in_progress"}, []))
+        self.sessions = [write("a.txt", "second\n")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual((self.parked(), self.completed()), (["first\n"], ["t1"]))
+
+    def test_an_approval_whose_acceptance_was_lost_is_not_taken_over(self):
+        self.sessions = [write("a.txt", "first\n")]
+        with mock.patch.object(engine.Engine, "_accept", side_effect=Crash()), self.assertRaises(Crash):
+            self.launch(self.manifest(("t1", [], {"max_retries": 0})))
+        self.resume()
+        # The only attempt number is used up, so the work waits for a person.
+        self.assertEqual((self.statuses(), self.completed()), ({"t1": "needs_review"}, []))
+        self.assertIn("no attempt is left", self.task("t1")["reason"])
+        self.assertEqual(self.parked(), ["first\n"])
+
+
+class SignalTest(ResumeCase):
+    def ends_in_order(self, name):
+        number = getattr(signal, name, None)
+        if number is None:
+            self.skipTest(f"this system has no {name}")
+        before = signal.getsignal(number)
+
+        def interrupted(worktree, **_):
+            write("a.txt", "first\n")(worktree)
+            signal.raise_signal(number)
+            return 1
+        self.sessions = [interrupted]
+        self.assertEqual(self.launch(self.manifest(ONE)), codes.RUN_INCOMPLETE)
+        self.assertIs(signal.getsignal(number), before)
+        self.assertEqual((self.record()["status"], self.statuses()), ("stopped", {"t1": "ready"}))
+        self.assertIn(name, self.record()["status_reason"])
+        self.assertTrue((self.root / self.run_id() / "report.md").is_file())
+        self.assert_settled()
+        self.assertEqual(self.parked(), ["first\n"])
+        self.sessions = [write("a.txt", "second\n")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+
+    def test_ctrl_c(self):
+        self.ends_in_order("SIGINT")
+
+    def test_sigterm(self):
+        self.ends_in_order("SIGTERM")
+
+    def test_ctrl_break(self):
+        self.ends_in_order("SIGBREAK")
+
+    def test_a_stop_during_a_review_does_not_wait_for_it_and_accepts_nothing(self):
+        def answer(_):
+            signal.raise_signal(signal.SIGINT)
+            raise AssertionError("the review went on")
+        self.sessions, self.reviews = [write("a.txt")], [answer]
+        self.launch(self.manifest(ONE))
+        self.assertEqual((self.record()["status"], self.statuses(), self.completed()), ("stopped", {"t1": "ready"}, []))
+        self.assertEqual(self.parked(), ["work\n"])
+
+    def test_the_lock_is_free_again_after_every_ending(self):
+        self.sessions = [write("a.txt")]
+        self.launch(self.manifest(ONE))
+        with runs.lock(self.root):
+            with self.assertRaisesRegex(runs.RunError, "another supervised run"):
+                self.resume()
+            with self.assertRaisesRegex(runs.RunError, "another supervised run"):
+                supervise.cleanup(self.repo, self.env, self.run_id(), out=self.printed.append)
+            with self.assertRaisesRegex(runs.RunError, "another supervised run"):
+                self.launch(self.manifest(ONE))
+
+
+class ApprovalTest(ResumeCase):
+    COMMAND = "make release"
+
+    def setUp(self):
+        super().setUp()
+        self.trust_a_key()
+        self.override = {"rules": {"extra": [{"id": "make-release", "lane": 3, "pattern": r"\bmake\s+release\b"}]}}
+        self.configure()
+
+    def try_command(self, worktree):
+        """What the agent hook does when the builder runs the command."""
+        return enforce.check_command(self.COMMAND, worktree, self.cfg, self.env, self.worktree_state(), mode="hook",
+                                     consume=True)
+
+    def asks(self, name="a.txt", text="before\n"):
+        def session(worktree, **_):
+            write(name, text)(worktree)
+            self.assertEqual(self.try_command(worktree).code, codes.APPROVAL_REQUIRED)
+            return 0
+        return session
+
+    def runs_it(self, worktree, **_):
+        self.assertEqual(self.try_command(worktree).code, codes.OK)
+        return write("b.txt", "after\n")(worktree)
+
+    def blocks_a_commit(self, name="a.txt"):
+        """As when the pre-commit hook refuses the builder: the request is for the builder's tree and parent."""
+        def session(worktree, **_):
+            write(name)(worktree)
+            gate.open_request(self.worktree_state(), {
+                "kind": "git-commit", "repo": Path(worktree).as_posix(), "tree": "1" * 40, "parent": "2" * 40})
+            return 0
+        return session
+
+    def sign(self, name="t1", **options):
+        for request_id in self.task(name)["request_ids"]:
+            gate.sign(self.worktree_state(), request_id, self.key, self.cfg, **options)
+
+    def test_a_blocked_command_waits_and_other_tasks_go_on(self):
+        self.sessions = [self.asks(), write("c.txt")]
+        self.launch(self.manifest(ONE, ("t2", ["t1"], {}), ("t3", [], {})))
+        self.assertEqual(self.statuses(), {"t1": "blocked_lane3", "t2": "skipped", "t3": "done"})
+        self.assertEqual(self.completed(), ["t3"])
+        pending = self.data()["pending_approvals"][0]
+        self.assertTrue(pending["resumable"])
+        self.assertIn(self.task("t1")["request_ids"][0], pending["requests"][0]["approve_command"])
+        self.sign()
+        self.sessions = [self.runs_it, write("d.txt")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual(self.completed(), ["t1", "t2", "t3"])
+        self.assertIn(self.COMMAND, self.prompts[2])
+        # The earlier work was put back on top of what t3 had added since.
+        self.assertEqual([self.show(f"{self.head()}:{name}") for name in ("a.txt", "b.txt")], ["before\n", "after\n"])
+
+    def test_missing_expired_and_spent_approvals_are_reported_and_nothing_is_built(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        request_id = self.task("t1")["request_ids"][0]
+        action = gate.load_request(self.worktree_state(), request_id)["action"]
+        for prepare, word in ((lambda: None, "no signed approval"),
+                              (lambda: self.sign(now=int(time.time()) - 5000), "expired"),
+                              (lambda: (self.sign(), gate.verify(self.worktree_state(), action, self.cfg, self.env)),
+                               "already used")):
+            prepare()
+            self.assertEqual(self.resume(), codes.RUN_INCOMPLETE)  # no session is scripted: one would fail
+            self.assertEqual(self.statuses(), {"t1": "blocked_lane3"})
+            self.assertIn(word, self.task("t1")["reason"])
+            self.assertEqual(self.data()["pending_approvals"][0]["requests"][0]["id"], request_id)
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_an_approved_command_that_was_not_run_leaves_the_task_open(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+        self.sessions = [write("b.txt")]
+        self.resume()
+        self.assertEqual(self.statuses(), {"t1": "needs_review"})
+        self.assertIn("was not run", self.task("t1")["reason"])
+
+    def test_the_same_command_blocked_again_is_noticed(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+
+        def twice(worktree, **_):
+            self.assertEqual(self.try_command(worktree).code, codes.OK)
+            self.assertEqual(self.try_command(worktree).code, codes.APPROVAL_REQUIRED)
+            return 0
+        self.sessions = [twice]
+        self.resume()
+        self.assertEqual((self.statuses(), len(self.prompts)), ({"t1": "blocked_lane3"}, 2))
+
+    def test_a_crash_before_the_approved_command_ran_keeps_the_approval_and_the_work(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+
+        def dies(worktree, **_):
+            raise Crash()
+        self.sessions = [dies]
+        with self.assertRaises(Crash):
+            self.resume()
+        self.sessions = [self.runs_it]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertIn("directory: ", self.prompts[-1])
+        self.assertEqual([self.show(f"{self.head()}:{name}") for name in ("a.txt", "b.txt")], ["before\n", "after\n"])
+
+    def test_a_crash_before_the_earlier_work_was_put_back_does_not_lose_it(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+        with mock.patch.object(engine.Engine, "_restore", side_effect=Crash()), self.assertRaises(Crash):
+            self.resume()
+        self.sessions = [self.runs_it]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual(self.show(f"{self.head()}:a.txt"), "before\n")
+
+    def test_one_approval_serves_one_of_two_tasks_that_want_the_same(self):
+        self.sessions = [self.asks("a.txt"), self.asks("c.txt")]
+        self.launch(self.manifest(ONE, ("t2", [], {})))
+        self.assertEqual(self.task("t1")["request_ids"], self.task("t2")["request_ids"])
+        self.sign()
+        self.sessions = [self.runs_it]
+        self.resume()
+        self.assertEqual(self.statuses(), {"t1": "done", "t2": "blocked_lane3"})
+        self.assertIn("another task uses this approval", self.task("t2")["reason"])
+        self.sign("t2")
+        self.sessions = [lambda worktree, **_: self.assertEqual(self.try_command(worktree).code, codes.OK) or 0]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+
+    def test_an_approval_that_ran_out_before_its_task_began_is_asked_for_again(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+        states = iter([(True, "", "marker"), (False, "approval has expired", "")])
+        with mock.patch.object(engine.Engine, "approval_state", side_effect=lambda _: next(states)):
+            self.resume()  # no session is scripted: one would fail
+        self.assertEqual(self.statuses(), {"t1": "blocked_lane3"})
+        self.assertIn("has expired", self.task("t1")["reason"])
+        self.sign()
+        self.sessions = [self.runs_it]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual(self.show(f"{self.head()}:a.txt"), "before\n")
+
+    def test_a_crash_after_the_approved_command_ran_goes_to_a_person(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+
+        def dies(worktree, **_):
+            self.runs_it(worktree)
+            raise Crash()
+        self.sessions = [dies]
+        with self.assertRaises(Crash):
+            self.resume()
+        self.resume()  # no session is scripted: one would fail
+        self.assertEqual((self.statuses(), self.completed()), ({"t1": "needs_review"}, []))
+        self.assertIn("approved command had been started", self.task("t1")["reason"])
+        self.assertEqual(self.parked("b.txt")[-1], "after\n")
+
+    def test_a_used_approval_is_never_asked_for_again(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+
+        def runs_it_and_fails(worktree, **_):
+            self.assertEqual(self.try_command(worktree).code, codes.OK)
+            return 1  # with no change in the tree this counts as a failure of the infrastructure
+        self.sessions = [runs_it_and_fails, write("b.txt")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertIn("Run each one exactly as written", self.prompts[1])
+        self.assertNotIn("Run each one exactly as written", self.prompts[2])
+        self.assertIn("Do not run them again", self.prompts[2])
+
+    def test_an_approval_cannot_resume_an_edit_or_a_push(self):
+        for action in ({"kind": "edit", "tool": "Write", "path": "/x"}, {"kind": "git-push", "updates": []},
+                       {"kind": "command", "command": "x"}):
+            def session(worktree, **_):
+                write("a.txt")(worktree)
+                gate.open_request(self.worktree_state(), action)
+                return 0
+            self.sessions = [session]
+            self.launch(self.manifest(ONE))
+            self.assertEqual((self.statuses(), self.completed()), ({"t1": "needs_review"}, []), action)
+            self.assertEqual(self.parked(), ["work\n"])
+
+    def test_a_blocked_commit_is_replayed_exactly_and_its_approval_is_used_up(self):
+        self.sessions = [self.blocks_a_commit()]
+        self.launch(self.manifest(ONE))
+        action = gate.load_request(self.worktree_state(), self.task("t1")["request_ids"][0])["action"]
+        self.assertEqual(action["parent"], self.record()["accepted_sha"])
+        self.assertEqual(action["tree"], self.git("rev-parse", self.task("t1")["parked_ref"] + "^{tree}"))
+        self.sign()
+        self.assertEqual(self.resume(), codes.OK, self.printed)  # and no builder session was needed
+        self.assertEqual((len(self.prompts), len(self.briefs), self.completed()), (1, 1, ["t1"]))
+        self.assertEqual(self.git("rev-parse", self.head() + "^{tree}", self.head() + "^").split(),
+                         [action["tree"], action["parent"]])
+        self.assertEqual(gate.verify(self.worktree_state(), action, self.cfg, self.env).code, "spent")
+
+    def test_a_request_whose_parent_moved_is_replaced_and_never_loosened(self):
+        self.sessions = [self.blocks_a_commit(), write("c.txt")]
+        self.launch(self.manifest(ONE, ("t2", [], {})))
+        self.assertEqual(self.statuses(), {"t1": "blocked_lane3", "t2": "done"})
+        action = gate.load_request(self.worktree_state(), self.task("t1")["request_ids"][0])["action"]
+        self.assertEqual(action["parent"], self.record()["accepted_sha"])  # after t2, not before it
+        self.assertIn("new request", self.task("t1")["reason"])
+        self.sign()
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual(self.completed(), ["t1", "t2"])
+        self.assertEqual([self.show(f"{self.head()}:{name}") for name in ("a.txt", "c.txt")], ["work\n", "work\n"])
+
+    def test_of_two_approved_commits_the_second_needs_a_new_approval(self):
+        self.sessions = [self.blocks_a_commit("a.txt"), self.blocks_a_commit("b.txt")]
+        self.launch(self.manifest(ONE, ("t2", [], {})))
+        self.sign("t1")
+        self.sign("t2")
+        old = self.task("t2")["request_ids"]
+        self.resume()
+        self.assertEqual(self.statuses(), {"t1": "done", "t2": "blocked_lane3"})
+        self.assertNotEqual(self.task("t2")["request_ids"], old)
+        self.sign("t2")
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual(self.completed(), ["t1", "t2"])
+
+    def test_a_blocked_commit_that_no_longer_applies_goes_to_a_person(self):
+        self.sessions = [self.blocks_a_commit("a.txt"), write("a.txt", "other\n")]
+        self.launch(self.manifest(ONE, ("t2", [], {})))
+        self.assertEqual(self.statuses(), {"t1": "needs_review", "t2": "done"})
+        self.assertEqual(self.parked(), ["work\n"])
+        self.assert_settled()
+
+
+class RetryTest(ResumeCase):
+    def test_a_retry_starts_after_the_reviewed_attempts_and_keeps_both_works(self):
+        self.sessions, self.reviews = [write("a.txt", "first\n"), write("a.txt", "x\n")], [ESCALATE, ESCALATE]
+        self.launch(self.manifest(ONE))
+        self.sessions = [write("a.txt", "first again\n")]
+        self.resume()  # nothing is asked for, so nothing is tried
+        self.assertEqual(len(self.prompts), 1)
+        self.resume(retry=["t1"])
+        self.assertEqual(self.task("t1")["review"]["decision"], f"supervise:{self.run_id()}:t1:2")
+        self.assertEqual(set(self.parked()), {"first\n", "first again\n"})
+        self.assertTrue(self.task("t1")["parked_ref"].endswith("/t1.2"))
+        self.sessions, self.reviews = [write("a.txt", "third\n")], [APPROVE]
+        self.assertEqual(self.resume(retry=["t1"]), codes.OK, self.printed)
+        self.assertEqual(self.completed(), ["t1"])
+        self.sessions = []
+
+    def test_attempts_that_were_never_reviewed_are_not_used_up(self):
+        self.sessions = [write("a.txt", str(n)) for n in range(3)]
+        self.launch(self.manifest(("t1", [], {"verify": ["test -f b.txt"]})))
+        self.assertEqual(self.task("t1")["retry_count"], 2)
+        self.sessions = [write("b.txt")]
+        self.assertEqual(self.resume(retry=["t1"]), codes.OK, self.printed)
+        self.assertEqual((self.completed(), self.task("t1")["retry_count"]), (["t1"], 0))
+
+    def test_no_retry_goes_past_the_limit_the_report_accepts(self):
+        self.sessions, self.reviews = [write("a.txt", str(n)) for n in range(3)], [CHANGES] * 3
+        self.launch(self.manifest(ONE))
+        self.resume(retry=["t1"])
+        self.assertEqual(len(self.prompts), 3)
+        self.assertIn("no attempt is left", self.task("t1")["reason"])
+
+    def test_only_a_task_that_ended_badly_can_be_retried(self):
+        self.sessions = [write("a.txt")]
+        self.launch(self.manifest(ONE))
+        for name in ("t1", "other"):
+            with self.assertRaisesRegex(runs.RunError, "--retry"):
+                self.resume(retry=[name])
+
+
+class ChangedByAPersonTest(ResumeCase):
+    def setUp(self):
+        super().setUp()
+        self.sessions = [write("a.txt"), write("b.txt")]
+        self.reviews = [APPROVE, ESCALATE]
+        self.launch(self.manifest(ONE, ("t2", [], {})))
+
+    def assert_halts(self, word):
+        self.assertEqual(self.resume(retry=["t2"]), codes.RUN_INCOMPLETE)
+        self.assertEqual(self.record()["status"], "halted")
+        self.assertIn(word, self.record()["status_reason"])
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_a_file_a_person_left_is_not_deleted(self):
+        (self.worktree() / "note.txt").write_text("mine", encoding="utf-8")
+        self.assert_halts("not clean")
+        self.assertTrue((self.worktree() / "note.txt").exists())
+
+    def test_a_commit_a_person_made_is_not_undone(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "mine", cwd=self.worktree())
+        head = self.head()
+        self.assert_halts("not at the last accepted commit")
+        self.assertEqual(self.head(), head)
+
+    def test_another_branch_in_the_worktree_is_not_reset(self):
+        self.git("checkout", "-q", "-b", "mine", cwd=self.worktree())
+        self.assert_halts("not on the run branch")
+
+    def test_a_record_or_a_manifest_that_was_changed_is_refused(self):
+        directory = self.root / self.run_id()
+        record = (directory / runs.RUN_FILE).read_text(encoding="utf-8")
+        for old, new in (('"retry_count": 0', '"retry_count": -1'), ('"done"', '"finished"'),
+                         (self.record()["accepted_sha"], "HEAD"), ('"builder": "claude"', '"builder": "x"')):
+            self.assertIn(old, record)
+            (directory / runs.RUN_FILE).write_text(record.replace(old, new), encoding="utf-8")
+            with self.assertRaises(runs.RunError, msg=new):
+                self.resume()
+        (directory / runs.RUN_FILE).write_text(record, encoding="utf-8")
+        locked = directory / runs.LOCKED_MANIFEST
+        locked.write_bytes(locked.read_bytes().replace(b"Work on t1", b"Work on t9"))
+        with self.assertRaisesRegex(runs.RunError, "locked manifest"):
+            self.resume()
+
+    def test_cleanup_removes_only_the_worktree(self):
+        worktree, run_id, head = self.worktree(), self.run_id(), self.head()
+        refs = self.git("for-each-ref")
+        kept = sorted(path.name for path in (self.root / run_id).rglob("*"))
+        (worktree / "note.txt").write_text("mine", encoding="utf-8")
+        with self.assertRaisesRegex(runs.RunError, "not committed"):
+            supervise.cleanup(self.repo, self.env, run_id, out=self.printed.append)
+        self.assertTrue((worktree / "note.txt").exists())
+        (worktree / "note.txt").unlink()
+        self.assertEqual(supervise.cleanup(self.repo, self.env, run_id, out=self.printed.append), codes.OK)
+        self.assertFalse(worktree.exists())
+        self.assertEqual((self.git("for-each-ref"), self.head()), (refs, head))
+        self.assertEqual(sorted(path.name for path in (self.root / run_id).rglob("*")), kept)
+        self.assertEqual(self.completed(), ["t1"])  # the report still works
+        with self.assertRaisesRegex(runs.RunError, "cleaned up"):
+            self.resume()
+
+    def test_cleanup_keeps_a_worktree_that_is_on_something_else(self):
+        self.git("checkout", "-q", "--detach", cwd=self.worktree())
+        with self.assertRaisesRegex(runs.RunError, "nothing was removed"):
+            supervise.cleanup(self.repo, self.env, self.run_id(), out=self.printed.append)
+        self.assertTrue(self.worktree().exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
