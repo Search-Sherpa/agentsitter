@@ -17,8 +17,8 @@ ONE = ("t1", [], {})
 
 def in_git(*args):
     """A builder session that runs git in the worktree."""
-    def session(worktree, **_):
-        helpers.git(worktree, *args)
+    def session(worktree, env=None, **_):
+        helpers.git(worktree, *args, env=env)
         return 0
     return session
 

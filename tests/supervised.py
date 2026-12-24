@@ -6,6 +6,7 @@ real: git, the installed hooks, the engine, the consult wrapper and the report.
 """
 
 import atexit
+import itertools
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from agentsitter import config, hooks, procs, report, runs, state, supervise
@@ -83,6 +85,12 @@ class Supervised(unittest.TestCase):
         self.sessions, self.reviews, self.prompts, self.briefs, self.printed = [], [], [], [], []
         self.waited = []
         self.engine = None
+        # Two runs can start in one second here, and then only the random end of an id would order them.
+        count = itertools.count()
+        ordered = mock.patch.object(supervise, "secrets", SimpleNamespace(
+            token_hex=lambda size: f"{next(count):0{2 * size}x}"))
+        ordered.start()
+        self.addCleanup(ordered.stop)
 
     def configure(self, **supervise_settings):
         home = self.tmp / "home"
@@ -175,7 +183,8 @@ class Supervised(unittest.TestCase):
         return state.for_project(self.worktree(), self.env)
 
     def git(self, *args, cwd=None, check=True):
-        return helpers.git(cwd or self.repo, *args, check=check).stdout.strip()
+        # With the test's own config: the hooks must not go by the one of whoever runs the tests.
+        return helpers.git(cwd or self.repo, *args, env=self.env, check=check).stdout.strip()
 
     def head(self):
         return self.git("rev-parse", self.record()["run_branch"])
