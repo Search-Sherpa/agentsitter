@@ -13,6 +13,7 @@ git form, and None when it is. Plain `git commit` and `git push` forms that pass
 here are still lane 3 in `lanes.py` and are then left to the installed hooks.
 """
 
+import fnmatch
 import os
 import re
 import shlex
@@ -230,8 +231,34 @@ def _clean(args):
     return "clean is allowed only as a dry run"
 
 
-def _worktree(args):
-    return None if args[:1] == ["list"] else "only `git worktree list` is in the allowlist"
+def _worktree(args, settings):
+    """Only create fresh branches. Never move a ref or reuse another checkout."""
+    if args[:1] == ["list"]:
+        return None
+    reason = "only worktree list or worktree add [--no-track] -b NEW .worktrees/NAME [BASE] is allowed"
+    if args[:1] != ["add"]:
+        return reason
+    words = args[2:] if args[1:2] == ["--no-track"] else args[1:]
+    if len(words) not in (3, 4) or words[0] != "-b":
+        return reason
+    branch, path = words[1:3]
+    component = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+    if not re.fullmatch(r"(?:[.]worktrees|[.]claude/worktrees)/" + component, path):
+        return reason
+    if any(not re.fullmatch(component, part) or part.endswith((".", ".lock")) or ".." in part
+           for part in branch.split("/")):
+        return reason
+    for pattern in settings["protected_branches"]:
+        ref = pattern.casefold()
+        if not ref.startswith("refs/"):
+            ref = "refs/heads/" + ref
+        if fnmatch.fnmatchcase("refs/heads/" + branch.casefold(), ref):
+            return "worktree branch matches a protected branch"
+    if len(words) == 4 and words[3] not in ("HEAD", "main", "master"):
+        if not any(words[3] in (remote + "/main", remote + "/master")
+                   for remote in settings["allowed_remotes"]):
+            return reason
+    return None
 
 
 def _submodule(args):
@@ -256,7 +283,9 @@ def _subcommand(name, args, cfg):
         return None  # a forced rm is caught by its own rule
     checks = {"commit": _commit, "checkout": _checkout, "switch": _switch, "branch": _branch,
               "remote": _remote, "config": _config, "reset": _reset, "stash": _stash, "tag": _tag,
-              "clean": _clean, "worktree": _worktree, "submodule": _submodule, "reflog": _reflog}
+              "clean": _clean, "submodule": _submodule, "reflog": _reflog}
+    if name == "worktree":
+        return _worktree(args, cfg["git"])
     if name == "push":
         return _push(args, cfg["git"]["allowed_remotes"])
     if name == "fetch":
