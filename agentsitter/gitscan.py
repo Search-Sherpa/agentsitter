@@ -39,10 +39,13 @@ def is_zero(sha):
 
 
 class Git:
-    """Plain git with the hook's inherited environment, under one overall deadline."""
+    """Plain git under one overall deadline: by default in the current directory and with the
+    hook's inherited environment, or in `cwd` and with `env`."""
 
-    def __init__(self, seconds=None):
+    def __init__(self, seconds=None, cwd=None, env=None):
         self.deadline = time.monotonic() + (SCAN_SECONDS if seconds is None else seconds)
+        self.cwd = None if cwd is None else str(cwd)
+        self.env = env
 
     def check_time(self):
         if self.deadline - time.monotonic() <= 0:
@@ -54,8 +57,8 @@ class Git:
             raise ScanError("the checks ran out of time")
         try:
             done = subprocess.run(["git", "--no-optional-locks", *args], input=stdin,
-                                  capture_output=True, timeout=min(GIT_TIMEOUT, remaining),
-                                  env=dict(os.environ, **GIT_ENV))
+                                  capture_output=True, timeout=min(GIT_TIMEOUT, remaining), cwd=self.cwd,
+                                  env=dict(os.environ if self.env is None else self.env, **GIT_ENV))
         except subprocess.TimeoutExpired:
             raise ScanError(f"git {args[0]} timed out") from None
         except (OSError, subprocess.SubprocessError) as exc:
@@ -113,6 +116,11 @@ def pushed_commits(git, local_sha, remote_sha, url):
         stdin = "\n".join([local_sha] + ["^" + sha for sha in destination_commits(git, url)]) + "\n"
     else:
         stdin = f"{local_sha}\n^{remote_sha}\n"
+    return _listed_commits(git, stdin)
+
+
+def _listed_commits(git, stdin):
+    """The commits `git rev-list` names for these revisions, oldest first."""
     listed = git.run(["rev-list", "--reverse", "--stdin"],
                      stdin=stdin.encode("ascii")).stdout.decode("ascii", "replace").split()
     for sha in listed:
@@ -294,8 +302,30 @@ def scan_push(git, local_sha, remote_sha, max_file_bytes, url):
 
     Raises ScanError when the range cannot be read completely.
     """
+    return _scan_commits(git, pushed_commits(git, local_sha, remote_sha, url), max_file_bytes)
+
+
+def scan_commit_range(git, base_sha, head_sha, max_file_bytes):
+    """Findings for the commits after `base_sha` up to `head_sha`. Empty means clean.
+
+    Every commit is read, not only the last tree. `base_sha` must be an ancestor: otherwise
+    the range would leave out what the two do not share. No remote is asked. Raises ScanError
+    when the range is empty or cannot be read completely.
+    """
+    for sha in (base_sha, head_sha):
+        if not isinstance(sha, str) or not HEX_ID.match(sha) or is_zero(sha):
+            raise ScanError("a commit range needs two full commit ids")
+    if git.run(["merge-base", "--is-ancestor", base_sha, head_sha], ok=(0, 1)).returncode != 0:
+        raise ScanError(f"{base_sha[:12]} is not an ancestor of {head_sha[:12]}")
+    commits = _listed_commits(git, f"{head_sha}\n^{base_sha}\n")
+    if not commits:
+        raise ScanError("the commit range is empty")
+    return _scan_commits(git, commits, max_file_bytes)
+
+
+def _scan_commits(git, commits, max_file_bytes):
     findings, files = [], []
-    for commit in pushed_commits(git, local_sha, remote_sha, url):
+    for commit in commits:
         for path, blob in changed_files(git, commit):
             files.append((path, blob, commit))
     for path, blob, commit in files:

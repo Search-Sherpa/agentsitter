@@ -1,6 +1,7 @@
 """Command-line entry point: `python -m agentsitter <command> ...`."""
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import auto, codes, config, consult, enforce, gate, hooks, lanes, state
+from . import auto, codes, config, consult, enforce, gate, hooks, lanes, report, runs, state
 
 
 def _fail(message, code):
@@ -18,6 +19,9 @@ def _fail(message, code):
 
 
 def _state(cwd=None):
+    """The state of the project at `cwd`, which a person named with --cwd, or of this directory."""
+    if cwd is not None and not os.path.isdir(cwd):
+        raise UsageError(f"--cwd is not a directory: {cwd}")
     return state.for_project(lanes.project_root(cwd or os.getcwd()), os.environ)
 
 
@@ -131,7 +135,7 @@ summarize = enforce.summarize
 
 def cmd_requests(args):
     items = [{"id": rid, "kind": doc["action"].get("kind", "?"), "summary": summarize(doc["action"])}
-             for rid, doc in gate.pending(_state())]
+             for rid, doc in gate.pending(_state(args.cwd))]
     if args.json:
         print(json.dumps(items))
     elif not items:
@@ -164,12 +168,11 @@ def _stdin_is_terminal():
 
 
 def _agent_session_reason(cfg):
-    try:
-        depth = int(os.environ.get("ADVISOR_DEPTH", "0") or "0")
-    except ValueError:
-        depth = 1
-    if depth >= 1:
+    depth = os.environ.get("ADVISOR_DEPTH", "0") or "0"
+    if not (depth.isascii() and depth.isdigit()) or int(depth) >= 1:  # as in consult.consult
         return "ADVISOR_DEPTH is set: this is an advisor process"
+    if os.environ.get("AGENTSITTER_SUPERVISE_RUN"):
+        return "AGENTSITTER_SUPERVISE_RUN is set: this is a session of a supervised run"
     markers = [name for name in cfg["family_markers"] if os.environ.get(name)]
     if markers:
         return f"agent session marker {', '.join(sorted(markers))} is set"
@@ -184,7 +187,7 @@ def cmd_approve(args):
     if refusal:
         return _fail(f"approve refused: {refusal}. Approvals are signed by a human in their own terminal; "
                      "nothing was signed.", codes.APPROVE_REFUSED)
-    return approve_request(_state(), cfg, args.request_id, args.key)
+    return approve_request(_state(args.cwd), cfg, args.request_id, args.key)
 
 
 def approve_request(st, cfg, request_id, key=None, confirm=input, out=None, err=None):
@@ -376,6 +379,46 @@ def cmd_auto(args):
     return codes.OK
 
 
+def cmd_report(args):
+    cfg = config.load(os.environ)
+    run_dir = runs.find_run(runs.runs_root(runs.main_worktree(os.getcwd()), os.environ), args.run_id)
+    run, plan = runs.load_run(run_dir)
+    records = report.collect_records(state.for_project(Path(run["worktree"]), os.environ), run)
+    data = report.build_report_data(plan, run, records, cfg)
+    if args.out is None:
+        sys.stdout.write(report.RENDERERS[args.format](data))
+        return codes.OK
+    out = os.path.abspath(os.path.expanduser(args.out))
+    if hooks.protected(out.replace("\\", "/"), cfg, os.environ):
+        return _fail("the report cannot be written over a protected file", codes.USAGE)
+    print(f"wrote {report.write_report(data, out, args.format).as_posix()}")
+    return codes.OK
+
+
+def cmd_supervise(args):
+    cfg = config.load(os.environ)
+    refusal = _agent_session_reason(cfg)
+    if refusal:
+        return _fail(f"supervise refused: {refusal}. A supervised run is started, resumed and cleaned up by a "
+                     "human in their own terminal; nothing was done.", codes.APPROVE_REFUSED)
+    from . import supervise
+    given = {name for name in ("builder", "branch", "base", "worktree_root", "dry_run", "max_hours", "max_consults",
+                               "retry", "yes") if getattr(args, name) not in (None, False, [])}
+    allowed = ({"max_hours", "max_consults", "retry", "yes"} if args.resume else set() if args.cleanup
+               else {"builder", "branch", "base", "worktree_root", "dry_run", "max_hours", "max_consults", "yes"})
+    if given - allowed:
+        names = ", ".join("--" + name.replace("_", "-") for name in sorted(given - allowed))
+        raise UsageError(f"{names} cannot be used with --{'resume' if args.resume else 'cleanup' if args.cleanup else 'manifest'}")
+    cwd, out = os.getcwd(), functools.partial(print, flush=True)
+    if args.cleanup:
+        return supervise.cleanup(cwd, os.environ, args.cleanup, out=out)
+    if args.resume:
+        return supervise.resume(cwd, cfg, os.environ, args.resume, args.max_hours, args.max_consults,
+                                retry=args.retry, yes=args.yes, out=out)
+    return supervise.launch(cwd, cfg, os.environ, args.manifest, args.builder, args.branch, args.base, args.max_hours,
+                            args.max_consults, args.worktree_root, args.dry_run, args.yes, out=out)
+
+
 def cmd_hook(args):
     if args.hook_kind == "agent":
         try:
@@ -440,11 +483,13 @@ def build_parser():
 
     p = sub.add_parser("requests", help="list pending approval requests")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--cwd", metavar="DIR", help="project or worktree whose requests to list (default: this one)")
     p.set_defaults(func=cmd_requests)
 
     p = sub.add_parser("approve", help="(approver only) sign one pending request in your own terminal")
     p.add_argument("request_id")
     p.add_argument("--key", help="private signing key (default: approver.signing_key)")
+    p.add_argument("--cwd", metavar="DIR", help="project or worktree the request is from (default: this one)")
     p.set_defaults(func=cmd_approve)
 
     p = sub.add_parser("budget", help="manage the consult budget")
@@ -475,6 +520,29 @@ def build_parser():
     st_p = auto_sub.add_parser("status", help="show autonomous continuation status")
     st_p.add_argument("--json", action="store_true")
     st_p.set_defaults(func=cmd_auto)
+
+    p = sub.add_parser("supervise", help="(approver only) run a manifest of tasks unattended, or resume or clean up a run")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--manifest", metavar="PATH", help="start a run of the tasks in this file")
+    mode.add_argument("--resume", metavar="RUN_ID", help="go on with a run that has ended")
+    mode.add_argument("--cleanup", metavar="RUN_ID", help="remove the worktree of a run; everything else is kept")
+    p.add_argument("--builder", choices=config.FAMILIES, help="model family that does the work")
+    p.add_argument("--branch", metavar="NAME", help="new branch for the run (default: agentsitter/run-<run id>)")
+    p.add_argument("--base", metavar="REF", help="commit to start from (default: the manifest's base_branch, or HEAD)")
+    p.add_argument("--max-hours", type=float, metavar="HOURS")
+    p.add_argument("--max-consults", type=int, metavar="N", help="cap on all consults of the run")
+    p.add_argument("--worktree-root", metavar="PATH", help="folder for run worktrees, outside the repository")
+    p.add_argument("--retry", action="append", default=[], metavar="TASK_ID",
+                   help="with --resume: try a failed task again (may be repeated)")
+    p.add_argument("--dry-run", action="store_true", help="check everything and show the plan, then stop")
+    p.add_argument("--yes", action="store_true", help="do not ask before starting")
+    p.set_defaults(func=cmd_supervise)
+
+    p = sub.add_parser("report", help="show what a supervised run finished, decided and left for you")
+    p.add_argument("run_id", nargs="?", metavar="RUN_ID", help="default: the latest run of this repository")
+    p.add_argument("--format", choices=sorted(report.RENDERERS), default="markdown")
+    p.add_argument("--out", metavar="PATH", help="write the report to a file instead of printing it")
+    p.set_defaults(func=cmd_report)
 
     p = sub.add_parser("hook", help="entry points called by git and agent harnesses")
     hook_sub = p.add_subparsers(dest="hook_kind", metavar="KIND")
@@ -515,5 +583,5 @@ def main(argv=None):
         return _fail(str(exc), codes.USAGE)
     except enforce.CheckpointError as exc:
         return _fail(str(exc), codes.USAGE)
-    except auto.AutoError as exc:
+    except (auto.AutoError, runs.RunError, report.ReportError) as exc:
         return _fail(str(exc), codes.USAGE)

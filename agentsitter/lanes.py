@@ -111,6 +111,9 @@ BUILTIN_RULES = [
      "pattern": B + r"(?:agentsitter|(?:agent[-_])?babysitter)(?:\.exe)?\s+approve\b|" + B + r"ssh-keygen(?:\.exe)?\b.*\s-Y\s+sign\b"},
     {"id": "governance-auto", "lane": 3, "category": "self-protection", "terminal_only": True,
      "pattern": B + r"(?:agentsitter|(?:agent[-_])?babysitter)(?:\.exe)?\s+auto\b(?!\s+status\b)"},
+    # Every form, the dry run included: a run is started, resumed and cleaned up by a person.
+    {"id": "governance-supervise", "lane": 3, "category": "self-protection", "terminal_only": True,
+     "pattern": B + r"(?:agentsitter|(?:agent[-_])?babysitter)(?:\.exe)?\s+supervise\b"},
     # The two LINT_BANNED names only hand a word list to tests/test_clean_room.py. Nothing
     # in this package reads them by default, so STEERING_VAR leaves them out.
     # Unsetting stays gated for every name: only the first name after `unset` is read.

@@ -101,6 +101,25 @@ When autonomous continuation is active for your session:
   `BLOCKED_LANE_3` tasks remain and the checkpoint passes, stop and present the
   pending request ids to the approver.
 
+## Supervised runs
+
+If `AGENTSITTER_SUPERVISE_RUN` is set, you are one builder session in an
+unattended run. A host process commits, checks and reviews what you leave.
+
+- Do the one task in the prompt and leave the changes in the files. You need not
+  commit. Nobody can answer a question.
+- Stay in the current directory and on its branch. Do not create or switch
+  branches, fetch, push, tag, stash or add a worktree: any such change ends the
+  whole run.
+- If something is refused as lane 3, do not look for another way. Stop, and end
+  the session. The run reports the request to the approver and comes back to the
+  task after the approval.
+- When the prompt lists approved commands, run each exactly as written, in the
+  directory it names, before anything else.
+
+Never run `agentsitter supervise` yourself, in any form. It is for the approver's
+own terminal. `agentsitter report` is lane 1: use it to read how a run went.
+
 ## Writing a good brief
 
 - Self-contained: the advisor sees only the brief and read-only files.

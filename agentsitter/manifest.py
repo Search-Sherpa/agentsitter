@@ -29,9 +29,8 @@ MAX_PROMPT_CHARS = 32768
 MAX_VERIFY_COMMANDS = 16
 MAX_VERIFY_CHARS = 2048
 VERIFY_TIMEOUT_RANGE = (5, 3600)
-# Used until the config carries a `supervise` section of its own.
-DEFAULT_MAX_RETRIES = 2
-MAX_CONFIG_RETRIES = 999998  # an attempt's number, one more, has at most six digits
+DEFAULT_MAX_RETRIES = config.DEFAULTS["supervise"]["max_retries"]  # for a config without the section
+MAX_CONFIG_RETRIES = config.MAX_RETRIES_RANGE[1]
 
 NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]*")
 TASK_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")

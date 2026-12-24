@@ -452,6 +452,97 @@ How it works:
   has its own `auto.json` separate from the main checkout, so run
   `agentsitter auto on|off|status` from inside the target worktree.
 
+## Supervised runs (opt-in)
+
+`agentsitter supervise` works through a list of tasks without you, for example
+overnight. A Python process that you start in your own terminal gives each task
+to a fresh builder session, commits the result, checks it, has another model
+family review it, and only then accepts it. In the morning `agentsitter report`
+shows what is done, what was decided and what waits for you. No model decides
+whether a task counts as done.
+
+**No real overnight run is on record yet.** The tests use real git, the real
+hooks and stub advisors, and never call a model. Begin with a dry run and one
+small task in a repository you can throw away.
+
+Write the tasks in a JSON file (see `examples/tasks.example.json`). Each has an
+`id`, a `title`, a `prompt`, optional `depends_on`, and `verify`: the commands
+that must pass, which must all be lane 1. Then:
+
+```sh
+agentsitter supervise --manifest tasks.json --builder claude --dry-run
+agentsitter supervise --manifest tasks.json --builder claude
+agentsitter report
+```
+
+What must hold before a run starts:
+
+- `git.autonomous_feature_branch` is on, and all four git hooks are installed
+  and current;
+- the builder's user settings call `agentsitter hook agent` for shell commands
+  and edits. This is checked for Claude Code (`settings.json`) and Codex
+  (`hooks.json`). For any other CLI, or a hook you wired in elsewhere, set
+  `supervise.builders.<family>.harness_hooks` to `true`; the preview then says
+  that nobody checked it;
+- the advisor CLI for each seat the tasks use is there, and is of another family;
+- the new branch is not protected and does not exist, and the worktree folder
+  does not overlap the repository, the state, the config or this package.
+
+The preview shows the builder's command line, the limits and every verify
+command exactly. Nothing is created before you answer `y`.
+
+What happens to each task:
+
+1. The builder works in a linked git worktree of its own, on the run's branch
+   (`agentsitter/run-<run id>`). Its prompt is given on stdin or as a file, never
+   on the command line, and no shell is involved.
+2. If any other ref, any worktree, the git config or a git hook has changed, the
+   task goes to `needs_review` and the run halts.
+3. All changes become one commit on the last accepted commit, made through the
+   `pre-commit` hook. It is scanned for secrets and large files.
+4. The verify commands run on exactly that commit. One that changes a tracked
+   file counts as failed.
+5. An advisor of another family gets the whole diff. A diff over
+   `max_review_diff_bytes`, or one with binary content, is not sent: the task goes
+   to `needs_review`. Only a first line that says `VERDICT: APPROVE` and nothing
+   else accepts the task.
+6. A failed check or `CHANGES_REQUESTED` starts another attempt, up to
+   `max_retries`. Everything else ends the task without accepting it.
+
+Work that is not accepted is kept as a commit under
+`refs/agentsitter/parked/<run id>/` and as a patch in the run's folder, and the
+branch goes back to the last accepted commit. Files that git ignores are in
+neither. They stay in the worktree until you clean up, or move to
+`artifacts/leftover.<n>` in the run's folder when only the rejected work ignored
+them.
+
+**Lane 3.** When the builder asks for something that needs your approval, the
+task waits and independent tasks go on. The report prints the exact
+`agentsitter approve --cwd <worktree> <id>` for it. Approve, then run
+`agentsitter supervise --resume <run id>` before the approval expires (15
+minutes by default). A blocked commit is bound to its parent, so when the branch
+has moved since, the run opens a new request and the report shows that one.
+Protected edits, pushes and secret findings cannot be resumed by an approval.
+
+**Stopping.** Ctrl+C ends the run in order: the work in progress is parked and
+its task is ready again. After a crash or a power cut, `--resume` does the same.
+A task that was stopped after an approved command had started goes to
+`needs_review` instead, since only you can tell how far the command got.
+A review that was on its way when the run ended is never taken over; the task is
+built and reviewed again. `--retry <task id>` tries a failed task again. It
+cannot go past the retry limit, because the report would not accept such an
+attempt.
+
+**Where things are.** The record is in
+`<state directory>/<key of the main worktree>/supervise/<run id>/`: `run.json`,
+the locked manifest, `report.md`, and the folders `logs`, `prompts` and
+`artifacts`. `agentsitter supervise --cleanup <run id>` removes the worktree and
+keeps all of that, the branch and the parked work. Files that git ignores go with
+the worktree. Only one run of a repository can be active.
+
+Leave the repository alone while a run lasts. A commit, a fetch or a new branch
+of yours in any of its worktrees looks like tampering and halts the run.
+
 ## Command reference
 
 | Command | What it does |
@@ -461,8 +552,12 @@ How it works:
 | `agentsitter check [--json] -- CMD...` | Say whether a command may run now and what to do if not. Opens an approval request for lane 3. Does not use up an approval. |
 | `agentsitter run -- CMD...` | Run the command with bash only if its lane allows it now. Uses up the approval it relies on, after checking that bash starts, so a broken bash path does not cost an approval. Exits with the command's own code when it runs. One argument after `--` is a shell command line, taken as written (`agentsitter run -- "make build && make test"`). Several arguments are separate words and stay separate, except a bare operator such as `&&`. The same holds for `classify` and `check`. |
 | `agentsitter checkpoint [--json]` | Check the uncommitted change set of the current repository, including untracked files. Lane 2 when it is large or touches sensitive paths. |
-| `agentsitter requests [--json]` | List pending approval requests. |
-| `agentsitter approve REQUEST_ID [--key PATH]` | Approver only. Show the request and sign it after a `y`. The key defaults to `approver.signing_key`. |
+| `agentsitter requests [--json] [--cwd DIR]` | List pending approval requests of this project, or of the worktree `--cwd` names. |
+| `agentsitter approve REQUEST_ID [--key PATH] [--cwd DIR]` | Approver only. Show the request and sign it after a `y`. The key defaults to `approver.signing_key`. A request of another worktree is found only when `--cwd` names that worktree. |
+| `agentsitter supervise --manifest PATH [--builder FAMILY] [--branch NAME] [--base REF] [--max-hours H] [--max-consults N] [--worktree-root PATH] [--dry-run] [--yes]` | Approver only. Check everything, show the plan, and run the tasks. See [Supervised runs](#supervised-runs-opt-in). |
+| `agentsitter supervise --resume RUN_ID [--retry TASK_ID] [--max-hours H] [--max-consults N] [--yes]` | Approver only. Go on with a run that has ended. `--max-consults` counts the consults of the whole run, the earlier ones included. |
+| `agentsitter supervise --cleanup RUN_ID` | Approver only. Remove the run's worktree, unless it holds changes that are not committed. |
+| `agentsitter report [RUN_ID] [--format markdown\|json] [--out PATH]` | Show what a run did, by default the latest. Reads only, and lane 1. |
 | `agentsitter budget reset` | Reset the consult budget window. This is itself lane 3 and needs an approval. |
 | `agentsitter install-hooks [--repo DIR] [--force]` | Install the `pre-commit`, `pre-merge-commit`, `pre-push` and `pre-rebase` hooks. |
 | `agentsitter auto on [--plan FILE] [--ttl SEC] [--max-nudges N] [--max-stalled N] [--max-question-blocks N] [--allow-ask-user]` | Approver only. Enable bounded autonomous continuation for the current project/worktree. `--ttl` is required when `--plan` is omitted. |
@@ -513,7 +608,8 @@ Codes from `agentsitter` commands (`agentsitter/codes.py`):
 | 14 | The builder's model family cannot be established |
 | 20 | Lane 3: a signed human approval is required |
 | 21 | The approval on file is not valid (expired, badly signed, or for another action) |
-| 22 | The `approve` or `auto on`/`off` command refused (agent session, non-TTY, or not signed) |
+| 22 | The `approve`, `auto on`/`off` or `supervise` command refused (agent session, non-TTY, or not confirmed) |
+| 30 | A supervised run ended, and not every task is done |
 
 The agent-harness hook itself exits 0 (allow) or 2 (block). A git hook exits
 with the agentsitter code, and git reports the hook as failed.
@@ -576,6 +672,18 @@ working tree all day. Unknown top-level keys are an error.
 | `auto.question_tools` | `["AskUserQuestion"]` | Tool names intercepted by `PreToolUse` during `auto` (non-empty strings; cannot overlap shell or edit tools). Keep the harness `PreToolUse` matcher in sync. |
 | `auto.plan_must_be_in_repo` | `true` | Require `--plan` files to reside inside the repository root without symbolic links or reparse points. |
 | `auto.hook_timeout_seconds` | `15` | Shared deadline in seconds for fingerprint and checkpoint work inside `Stop` (1..60). |
+| `supervise.builder` | `null` | The family that builds when `--builder` is not given. |
+| `supervise.max_hours` | `4.0` | Time budget of one launch or resume (above 0, at most 24). |
+| `supervise.max_consults` | `20` | Cap on all consults of a run (1..100). It replaces `budget.per_window` for the run's own reviews and does not reset anything. |
+| `supervise.max_retries` | `2` | Further attempts a task may have (0..5). A task can ask for fewer. |
+| `supervise.max_infra_failures` | `3` | The run stops when this many builder sessions in a row fail without a change, or this many reviews in a row give no verdict (1..10). |
+| `supervise.backoff_base_seconds`, `.backoff_cap_seconds` | `30`, `300` | The wait after such a failure doubles from the first to the second (1..600, and up to 3600). |
+| `supervise.task_timeout_seconds` | `1800` | Longest builder session (30..14400). |
+| `supervise.verify_timeout_seconds` | `300` | Longest verify command, unless the manifest sets its own (5..3600). |
+| `supervise.min_task_headroom_seconds` | `120` | No task starts with less time than this left (0..3600). |
+| `supervise.max_review_diff_bytes` | `65536` | A larger diff is not reviewed; its task goes to `needs_review` (4096..524288). |
+| `supervise.worktree_root` | `null` | Folder for run worktrees. `null` means `~/.local/share/agentsitter/worktrees`. |
+| `supervise.builders.<family>` | claude and codex | How to start a builder: `command` (a list of words, never a shell line), `prompt_mode` (`stdin`, or `file_arg` for a file path as the last argument) and `harness_hooks`. |
 | `bash` | `null` | Path to a POSIX bash for the wrappers when `AGENTSITTER_BASH` is not set. |
 
 Environment variables are listed in `.env.example`.
@@ -672,6 +780,27 @@ Read this before you rely on it.
     when `stop_hook_active` is true so a session cannot be trapped in a loop).
   - State is keyed per `project_root` (including each linked git worktree), so
     an activation in the main checkout does not govern a worktree or vice versa.
+- A supervised run (`agentsitter supervise`) is held together by the same
+  tripwires:
+  - The builder and the verify commands run with your permissions. The run
+    notices a changed ref, worktree, git config or hook after the fact and halts;
+    it does not prevent the change or undo it. An edit to a file of another
+    checkout is not noticed by the run, only by the agent hook if that applies.
+  - Verify commands run code the builder wrote. Files that git ignores stay in
+    the worktree, so a check can pass because of one, also one that an earlier
+    task left.
+  - The reviewer is a model. It gets the whole diff, but the Gemini wrapper hands
+    a brief over 24 KB to its CLI as a file to read, and nothing proves that the
+    CLI read all of it. The Claude and Grok wrappers pass the brief as an
+    argument, so a diff that would not fit goes to `needs_review`.
+  - An approved command that was used is known to have been allowed, not to have
+    succeeded.
+  - Logs, prompts, parked commits and patches can hold what a builder printed or
+    wrote, a secret included. They stay on this computer. Do not push
+    `refs/agentsitter/`.
+  - `AGENTSITTER_SUPERVISE_RUN` is set for everything a run starts. The commands
+    that belong to you refuse to run where it is set. Like the other checks of
+    the session, that is a tripwire: a process can remove the variable.
 - The terminal check and the real passphrase prompt in `agentsitter approve`
   cannot be exercised by the automated tests. They were checked by hand once,
   on Windows 11 with OpenSSH for Windows 9.5 in PowerShell: the prompt was

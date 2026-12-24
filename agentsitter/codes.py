@@ -11,3 +11,4 @@ FAMILY_UNKNOWN = 14     # the builder's model family cannot be established
 APPROVAL_REQUIRED = 20  # lane 3: a signed human approval is required
 APPROVAL_INVALID = 21   # the approval is missing, expired, spent or badly signed
 APPROVE_REFUSED = 22    # the approve command refused to sign
+RUN_INCOMPLETE = 30     # a supervised run ended with tasks that are not done

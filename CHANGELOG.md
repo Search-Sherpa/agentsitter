@@ -8,6 +8,25 @@ any release may change behaviour.
 
 Development version, not a release. It holds what is on `main` since 0.2.1.
 
+Supervised runs (`agentsitter supervise`), started by a person only.
+
+- New `agentsitter supervise --manifest|--resume|--cleanup`: a host-side process
+  runs the tasks of a manifest in a worktree of its own. Each task becomes one
+  scanned commit, must pass its verify commands, and needs a plain approval from
+  another model family. Work that is not accepted is parked, never dropped. The
+  command is refused in agent sessions and without a terminal (exit 22), and the
+  new rule `governance-supervise` makes it terminal-only in shell commands.
+- New `agentsitter report [RUN_ID]`, lane 1, shows the handoff report of a run.
+- `agentsitter approve` and `agentsitter requests` take `--cwd DIR` to act on the
+  requests of another worktree. Nothing is searched for.
+- New `supervise` config section with fixed bounds. A manifest's `max_retries` is
+  now held to at most 5 through it.
+- New exit code 30: a supervised run ended with tasks that are not done.
+- `approve`, `auto on`, `auto off` and `supervise` also refuse to run in anything a
+  supervised run started, and where `ADVISOR_DEPTH` is not a plain number.
+- `gitscan.scan_commit_range` scans a local range of commits with the checks of
+  the push scan.
+
 Documentation.
 
 - New `AGENTS.md` with the working rules for coding agents in this repository.
