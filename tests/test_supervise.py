@@ -145,6 +145,7 @@ class RefuseTest(Supervised):
         cases = (
                 ("VERDICT: APPROVE with one reservation", "no plain verdict"),
                 ("Here is my review.\nVERDICT: APPROVE", "no plain verdict"),
+                ("__VERDICT: APPROVE__\nVERDICT: CHANGES_REQUESTED", "no plain verdict"),
                 ("VERDICT: APPROVED", "no plain verdict"), ("VERDICT: Option A", "no plain verdict"),
                 ("VERDICT: ESCALATE\n- Ask.", "person to decide"), (CHANGES, "asks for changes"),
                 ("no verdict at all", "no verdict"), ("", "no verdict"))
@@ -201,6 +202,17 @@ class RefuseTest(Supervised):
         # No commit can hold it, so it is moved to the run's folder and not deleted.
         self.assertTrue((self.root / self.run_id() / "artifacts" / "leftover.1" / "inner" / "README.md").exists())
         self.assertTrue((self.root / self.run_id() / "artifacts" / "leftover.1" / "inner" / ".git").exists())
+
+    def test_a_repository_without_a_commit_does_not_stop_the_run(self):
+        def unborn(worktree, **_):
+            inner = Path(worktree) / "new" / "inner"
+            inner.mkdir(parents=True)
+            helpers.git(inner, "init", "-q")
+            return both(write("new/inner/notes", "hours\n"), write("new/a.txt"))(worktree)
+        entry = self.one("failed", [unborn], word="exit code 3", verify=["exit 3"])
+        self.assertEqual(self.show(entry["parked_ref"] + ":new/a.txt"), "work\n")
+        self.assertEqual((self.root / self.run_id() / "artifacts" / "leftover.1" / "new" / "inner" / "notes").read_bytes(),
+                         b"hours\n")
 
     def test_a_file_that_is_ignored_only_by_the_rejected_work_is_kept(self):
         self.one("failed", [both(write(".gitignore", "*.data\n"), write("deep/result.data", "hours\n"))],

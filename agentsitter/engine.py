@@ -188,8 +188,23 @@ class Engine:
 
     def _work_tree(self):
         """Everything in the worktree that git does not ignore, as a tree. Only the index changes."""
-        self.git("add", "-A")
+        if self._git_raw(["add", "-A"]).returncode != 0:
+            # Git refuses to add a repository that has no commit yet. It can be in no commit of ours.
+            self._move_out(self._empty_repositories())
+            self.git("add", "-A")
         return self.text("write-tree")
+
+    def _empty_repositories(self):
+        """Repositories without a commit that lie in the worktree and are not tracked."""
+        found = []
+        listed = self.git("ls-files", "--others", "--exclude-standard", "--directory", "-z").stdout
+        for name in self._names(listed):
+            for folder, inner, files in os.walk(str(self.worktree / name)):
+                if ".git" in inner or ".git" in files:
+                    if self._git_raw(["-C", folder, "rev-parse", "-q", "--verify", "HEAD"]).returncode != 0:
+                        found.append(os.path.relpath(folder, str(self.worktree)).replace(os.sep, "/"))
+                    inner.clear()
+        return found
 
     def reset_to_accepted(self):
         """Take the worktree back to the accepted commit. Everything git tracks was parked before."""
@@ -279,6 +294,10 @@ class Engine:
             raise Halt("the consult ledger names an attempt that is not a number")
         return max(map(int, numbers), default=0)
 
+    def _consults_used(self):
+        """All consults of the run, with those that a stop cut off before they were on the ledger."""
+        return len(self._ledger()) + self.run.get("interrupted_consults", 0)
+
     def retry_limit(self, task):
         limit = self.settings["max_retries"]
         return min(task.get("max_retries", limit), limit)
@@ -322,7 +341,7 @@ class Engine:
         entry = self.entry(task)
         self.reset_to_accepted()
         entry.update(entry.pop("closing"))
-        for key in ("provisional_sha", "resume"):
+        for key in ("provisional_sha", "resume", "restoring", "reviewing"):
             entry.pop(key, None)
         self.save()
         self.out(f"task {task['id']}: {entry['status']}"
@@ -344,6 +363,11 @@ class Engine:
             if "closing" in entry:
                 self._finish_closing(task)
                 continue
+            if entry.pop("restoring", False):
+                self.reset_to_accepted()  # half of the earlier work, perhaps with conflicts; its ref has it whole
+            decision = entry.pop("reviewing", None)
+            if decision and all(record.get("decision") != decision for record in self._ledger()):
+                self.run["interrupted_consults"] = self.run.get("interrupted_consults", 0) + 1
             count = max(entry["retry_count"], self.consulted_attempts(task))
             resume = entry.get("resume")
             if resume and resume["kind"] == "command" and any(map(self._is_spent, resume["approvals"].values())):
@@ -484,10 +508,16 @@ class Engine:
         none or it conflicts."""
         parked = entry.get("work_ref")
         self._require_run_branch()
-        if parked and self._git_raw(["cherry-pick", "-n", parked]).returncode == 0:
-            return True
-        self.reset_to_accepted()
-        return False
+        if not parked:
+            return False
+        entry["restoring"] = True
+        self.save()
+        restored = self._git_raw(["cherry-pick", "-n", parked]).returncode == 0
+        if not restored:
+            self.reset_to_accepted()
+        del entry["restoring"]
+        self.save()
+        return restored
 
     # ---- the loop ------------------------------------------------------------------------------
     def loop(self):
@@ -500,7 +530,7 @@ class Engine:
                 break
             if self._seconds_left() < max(self.settings["min_task_headroom_seconds"], 1):
                 raise Stopped("the time budget is used up")
-            if len(self._ledger()) >= self.max_consults:
+            if self._consults_used() >= self.max_consults:
                 raise Stopped("the consult budget of the run is used up")
             try:
                 self._run_task(task)
@@ -537,7 +567,9 @@ class Engine:
             self.save()
             return
         for request_id in sorted(resume.get("approvals", ())):
-            ok, reason, _ = self.approval_state(request_id)
+            ok, reason, marker = self.approval_state(request_id)
+            if ok:
+                resume["approvals"][request_id] = marker  # it may have been signed again since
             if not ok:  # it ran out while another task was at work
                 entry.pop("resume")
                 entry.update(status="blocked_lane3", request_ids=sorted(resume["approvals"]),
@@ -551,9 +583,11 @@ class Engine:
         notes, build, restored = "", True, False
         if resume:
             restored = self._restore(entry)
+            if entry.get("work_ref") and not restored:
+                # What was approved was approved for that work. It is not run on something else.
+                self._closed(task, "needs_review", "the work that waited for the approval no longer applies to the "
+                             "accepted work", work_ref=entry["work_ref"])
             if resume["kind"] == "commit":
-                if not restored:
-                    self._closed(task, "needs_review", "the approved commit no longer applies to the accepted work")
                 action = self._commit_action(self._work_tree())
                 if gate.request_id_for(action) not in resume["approvals"]:
                     # Never commit something else on the strength of an approval.
@@ -831,13 +865,15 @@ class Engine:
         if advisor in ARGUMENT_ADVISORS and len(brief.encode("utf-8")) > MAX_ARGUMENT_BYTES:
             self._closed(task, "needs_review", f"diff-too-large: the {advisor} CLI takes at most {MAX_ARGUMENT_BYTES} "
                          "bytes on this system")
-        if len(self._ledger()) >= self.max_consults:
+        if self._consults_used() >= self.max_consults:
             raise Stopped("the consult budget of the run is used up")
         attempt = entry["retry_count"] + 1
         decision = f"supervise:{self.run['run_id']}:{task['id']}:{attempt}"
         # The run has a cap of its own, set by the person who started it. The copy is for this
         # call only; the user's config and budget window stay as they are.
         cfg = config.merge(self.cfg, {"budget": {"per_window": self.max_consults}})
+        entry["reviewing"] = decision  # so that a consult that a stop cuts off still counts
+        self.save()
         try:
             with self._interruptible():
                 result = self.consult(self.state, cfg, self.child_env, decision, task["seat"], brief, self.worktree)
@@ -849,7 +885,10 @@ class Engine:
         self._check_commit_stands(task, commit, before, "the advisor")
         if self._status():
             self._closed(task, "needs_review", "the worktree changed during the review")
+        entry.pop("reviewing")
         verdict = parse_verdict(result.output) if result.status == "verdict" else ""
+        if verdict == "APPROVE" and parse_verdict(result.verdict) != "APPROVE":
+            verdict = ""  # the receipt holds another line, so the record would not show this approval
         entry["review"] = {"advisor": result.advisor, "decision": decision, "verdict": verdict or "none"}
         self.review_failures = 0 if result.status == "verdict" else self.review_failures + 1
         if verdict == "APPROVE":
@@ -873,7 +912,7 @@ class Engine:
             self._closed(task, "needs_review", "the worktree is not clean at the end of the checks")
         self.git("update-ref", self.ref, head, head)  # fails unless the branch is still exactly there
         entry = self.entry(task)
-        for key in ("provisional_sha", "resume"):
+        for key in ("provisional_sha", "resume", "work_ref"):
             entry.pop(key, None)
         entry.update(status="done", reason=None, commit_sha=commit, empty_diff=commit is None,
                      verify_results=results, review=review)

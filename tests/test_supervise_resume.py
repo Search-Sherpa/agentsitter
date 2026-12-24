@@ -102,7 +102,7 @@ class CrashTest(ResumeCase):
     def test_a_crash_on_the_way_to_acceptance(self):
         """Up to the review the steps are the same as above, so only those after it are tried."""
         self.assertIsNone(self.crash_at(99, APPROVE))
-        after_review = [number for number, what in enumerate(self.seen, 1) if what == "commit"][0] + 2
+        after_review = self.seen.index("update-ref") + 1
         self.assertEqual(self.seen[after_review - 1:], ["update-ref", "save", "save", "save"])
         self.every_crash(APPROVE, after_review, 1)
 
@@ -205,6 +205,12 @@ class SignalTest(ResumeCase):
         self.launch(self.manifest(ONE))
         self.assertEqual((self.record()["status"], self.statuses(), self.completed()), ("stopped", {"t1": "ready"}, []))
         self.assertEqual(self.parked(), ["work\n"])
+        # It is not on the ledger, and it still counts against the run's cap.
+        self.assertEqual((self.worktree_state().records("consults"), self.record()["interrupted_consults"]), ([], 1))
+        self.resume(max_consults=1)  # no session is scripted: one would fail
+        self.assertIn("consult budget", self.record()["status_reason"])
+        self.sessions = [write("a.txt")]
+        self.assertEqual(self.resume(max_consults=2), codes.OK, self.printed)
 
     def test_the_lock_is_free_again_after_every_ending(self):
         self.sessions = [write("a.txt")]
@@ -253,7 +259,10 @@ class ApprovalTest(ResumeCase):
         return session
 
     def sign(self, name="t1", **options):
-        for request_id in self.task(name)["request_ids"]:
+        self.sign_ids(self.task(name)["request_ids"], **options)
+
+    def sign_ids(self, request_ids, **options):
+        for request_id in request_ids:
             gate.sign(self.worktree_state(), request_id, self.key, self.cfg, **options)
 
     def test_a_blocked_command_waits_and_other_tasks_go_on(self):
@@ -334,6 +343,45 @@ class ApprovalTest(ResumeCase):
         self.sessions = [self.runs_it]
         self.assertEqual(self.resume(), codes.OK, self.printed)
         self.assertEqual(self.show(f"{self.head()}:a.txt"), "before\n")
+
+    def test_a_crash_in_the_middle_of_putting_it_back_does_not_spoil_it(self):
+        self.sessions = [self.asks("README.md", "mine\n")]
+        self.launch(self.manifest(ONE))
+        self.sign()
+        real = engine.Engine._git_raw
+
+        def git(running, args, stdin=b""):
+            if args[0] != "cherry-pick":
+                return real(running, args, stdin)
+            (running.worktree / "README.md").write_bytes(b"<<<<<<< half\n")
+            raise Crash()
+        with mock.patch.object(engine.Engine, "_git_raw", git), self.assertRaises(Crash):
+            self.resume()
+        self.sessions = [self.runs_it]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual(self.show(f"{self.head()}:README.md"), "mine\n")
+
+    def test_an_approved_command_is_not_run_when_its_work_no_longer_applies(self):
+        self.sessions = [self.asks("README.md", "mine\n"), write("README.md", "theirs\n")]
+        self.launch(self.manifest(ONE, ("t2", [], {})))
+        self.assertEqual(self.statuses(), {"t1": "blocked_lane3", "t2": "done"})
+        self.sign()
+        self.resume()  # no session is scripted: one would fail
+        self.assertEqual(self.statuses(), {"t1": "needs_review", "t2": "done"})
+        self.assertIn("no longer applies", self.task("t1")["reason"])
+        self.assertEqual(self.parked("README.md"), ["mine\n"])
+        self.assert_settled()
+
+    def test_an_approval_signed_again_while_its_task_waited_is_the_one_that_counts(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+        with mock.patch.object(engine.Engine, "loop", side_effect=engine.Stopped("early")):
+            self.resume()
+        self.assertEqual(self.statuses(), {"t1": "ready"})
+        self.sign_ids(self.task("t1")["resume"]["approvals"])
+        self.sessions = [self.runs_it]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
 
     def test_one_approval_serves_one_of_two_tasks_that_want_the_same(self):
         self.sessions = [self.asks("a.txt"), self.asks("c.txt")]
