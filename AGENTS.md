@@ -88,6 +88,19 @@ Check with `agentsitter status`. While it is on, use plain forms:
 - `git add`, `git fetch`, `git checkout -b <new>`, `git switch -c <new>`;
 - `git commit -m "..."` and `git push origin <branch>`.
 
+For a new task worktree, use a fresh branch that does not match a configured
+protected branch. For example, from the repository root:
+
+```sh
+git worktree add --no-track -b docs/topic .worktrees/topic origin/main
+```
+
+The destination is one named directory under `.worktrees/` or
+`.claude/worktrees/`. The `--no-track` flag is optional. Omit the base or
+use `HEAD`, `main`, `master`, or main or master on an allowed remote. If
+the installed version is uncertain, use `agentsitter classify` on the exact
+command first. A lane 1 result needs no signature.
+
 These still need an approval:
 
 - a commit on or a push to a protected branch: any `git.protected_branches`
@@ -95,7 +108,7 @@ These still need an approval:
   remote, when its `<remote>/HEAD` is set locally. Case is ignored;
 - amend, merge, rebase, `git pull`, force pushes and branch deletion;
 - creating, deleting or pushing a tag (listing tags is fine);
-- `git worktree add` and `git worktree remove`;
+- other forms of `git worktree add`, plus worktree removal, move, prune and repair;
 - any option before the subcommand, such as `git -C` or `git -c`. Only
   `--no-pager`, `-P` and `--no-optional-locks` are accepted, and not on a commit
   or push;
