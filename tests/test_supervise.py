@@ -548,6 +548,23 @@ class ProcessTest(Supervised):
         self.assertEqual(pulse.stat().st_size, before)
 
     @unittest.skipIf(os.name == "nt", "Windows has no process groups; a job holds the whole tree there")
+    def test_what_a_child_left_behind_in_its_group_is_ended_after_the_child_itself(self):
+        pulse = self.tmp / "pulse"
+        beat = f"import time\nwhile True:\n open({str(pulse)!r}, 'a').write('x')\n time.sleep(0.05)"
+        start = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {beat!r}])"
+        child = procs.subprocess.Popen([sys.executable, "-c", start], start_new_session=True)
+        for _ in range(200):  # until the child has ended; it is not waited for, as in kill_tree
+            state = procs.subprocess.run(["ps", "-o", "stat=", "-p", str(child.pid)], capture_output=True, text=True).stdout
+            if state.strip().startswith("Z") and pulse.exists():
+                break
+            engine.time.sleep(0.05)
+        self.assertTrue(state.strip().startswith("Z"))
+        procs.kill_tree(child)
+        before = pulse.stat().st_size
+        engine.time.sleep(0.5)
+        self.assertEqual(pulse.stat().st_size, before)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no process groups; a job holds the whole tree there")
     def test_only_our_own_processes_are_found(self):
         child = procs.subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
         other = procs.subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)

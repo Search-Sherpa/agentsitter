@@ -122,7 +122,9 @@ def _groups(leader, seen):
                 (line.split(None, 4) for line in listed.splitlines() if line.strip())]
     except (OSError, ValueError, subprocess.SubprocessError):
         return {leader}  # without `ps` the child's own group is all there is to go by
-    family, grown = {leader} | {pid for pid, _, _, _, started in rows if (pid, started) in seen}, True
+    # Whatever is in the child's own group is ours too: it may have started after its parent was seen.
+    family, grown = {leader} | {pid for pid, _, group, _, started in rows
+                                if group == leader or (pid, started) in seen}, True
     while grown:
         more = {pid for pid, parent, _, _, _ in rows if parent in family} - family
         family, grown = family | more, bool(more)
