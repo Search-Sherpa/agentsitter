@@ -77,6 +77,10 @@ class Supervised(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(os.path.realpath(tmp.name))
         (self.tmp / "etc").mkdir()
+        (self.tmp / "bin").mkdir()
+        if os.name == "nt":  # there only a file with an extension counts as a program; nothing starts these
+            for name in ("agy", "claude", "codex", "grok"):
+                (self.tmp / "bin" / f"{name}.exe").touch()
         self.repo = self.tmp / "repo"
         shutil.copytree(_template(), self.repo)
         self.key = None
@@ -105,6 +109,8 @@ class Supervised(unittest.TestCase):
         self.env = helpers.base_env(self.tmp / "etc", config=config.merge(chosen, self.override), family=None)
         self.env.update(HOME=str(home), USERPROFILE=str(home), GIT_CONFIG_NOSYSTEM="1",
                         AGENTSITTER_STATE_DIR=str(self.tmp / "state"))
+        self.env["PATH"] = self.env["PATH"].replace(
+            str(helpers.STUBS), str(helpers.STUBS) + os.pathsep + str(self.tmp / "bin"), 1)
         self.env.pop("CLAUDE_CONFIG_DIR", None)
         self.cfg = config.load(self.env)
 
