@@ -30,6 +30,19 @@
     "plan_must_be_in_repo": true,
     "hook_timeout_seconds": 15
   },
+  "supervise": {
+    "builder": "claude",
+    "max_hours": 4.0,
+    "max_consults": 20,
+    "max_retries": 2,
+    "builders": {
+      "claude": {
+        "command": ["claude", "-p", "--permission-mode", "acceptEdits"],
+        "prompt_mode": "stdin",
+        "harness_hooks": false
+      }
+    }
+  },
   "advisors": {
     "gemini": {
       "model": "gemini-REPLACE-WITH-YOUR-MODEL"

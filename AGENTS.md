@@ -13,7 +13,9 @@ procedure: exit codes, consults, approvals and autonomous continuation.
   `gitscan.py` cover feature-branch git, `auto.py` is autonomous continuation,
   `manifest.py` validates the task manifest, `report.py` writes the handoff
   report, `display.py` makes untrusted text safe to show, and `config.py` holds
-  the defaults.
+  the defaults. A supervised run is `supervise.py` (start, resume, clean up),
+  `preflight.py` (what must hold first), `engine.py` (the task loop), `procs.py`
+  (child processes) and `runs.py` (the record on disk).
 - `agentsitter/advisors/`: shell wrappers for the advisor CLIs.
 - `skill/SKILL.md`: the procedure for agents in governed sessions.
 - `examples/`: agent hook settings. `docs/`: the architecture diagram.
@@ -50,8 +52,9 @@ The highest lane found in a command wins.
 
 ## Never do these
 
-- Never run `agentsitter approve`, `agentsitter auto on` or `agentsitter auto off`.
-  They belong to the human approver, in their own terminal.
+- Never run `agentsitter approve`, `agentsitter auto on`, `agentsitter auto off`
+  or `agentsitter supervise`. They belong to the human approver, in their own
+  terminal.
 - Never set or change an `AGENTSITTER_*` variable. The only exceptions are
   `AGENTSITTER_LINT_BANNED` and `AGENTSITTER_LINT_BANNED_FILE`, which only the
   clean-room test reads.
