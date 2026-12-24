@@ -272,6 +272,7 @@ def _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, ma
             preflight.check_hooks(running.worktree)
             preflight.check_verify_lanes(plan, running.worktree, cfg, env)
             if run["status"] == "creating":
+                running.clear_stale_locks()
                 running.reset_to_accepted()  # a stop may have come in the middle of the checkout
             running.recover("the run was interrupted")
             run.update(status="running", status_reason="")
@@ -288,7 +289,9 @@ def _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, ma
             ending = ("halted", str(exc))
         except (OSError, ValueError, gate.GateError) as exc:
             ending = ("halted", f"unexpected {type(exc).__name__}: {describe_error(exc)}")
-        run.update(status=ending[0], status_reason=clean_text(ending[1], 400))
+        # A run whose worktree was never made ready stays in that state, so that a resume makes it ready.
+        run.update(status=run["status"] if run["status"] == "creating" else ending[0],
+                   status_reason=clean_text(ending[1], 400))
         running.save()
         return _finish(run_dir, run, plan, cfg, env, out)
 

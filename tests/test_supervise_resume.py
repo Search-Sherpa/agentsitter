@@ -120,15 +120,15 @@ class CrashTest(ResumeCase):
             real(root, *args)
             raise Crash()
 
-        def dies_halfway(root, *args):
-            real(root, *args)
-            (self.worktree() / "README.md").unlink()
-            raise Crash()
-
         def branch_only(root, *args):
             self.git("branch", self.record()["run_branch"])
             raise Crash()
-        for dies in (dies_before, dies_after, dies_halfway, branch_only):
+        def dies_with_a_lock(root, *args):
+            real(root, *args)
+            (self.worktree() / "README.md").unlink()
+            self.leave_lock(self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree()), "index.lock")
+            raise Crash()
+        for dies in (dies_before, dies_after, dies_with_a_lock, branch_only):
             with self.subTest(dies=dies.__name__):
                 with mock.patch.object(supervise, "_change_worktrees", dies), self.assertRaises(Crash):
                     self.launch(self.manifest(ONE))
@@ -179,12 +179,23 @@ class CrashTest(ResumeCase):
         self.assertEqual(self.resume(), codes.OK, self.printed)
         self.assertEqual(set(self.parked()), {"first\n", "staged\n"})
 
-    def test_the_index_lock_of_a_killed_git_is_removed(self):
+    def leave_lock(self, folder, name):
+        lock = Path(folder) / name
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_bytes(b"")
+        os.utime(lock, (time.time() - 60, time.time() - 60))
+        return lock
+
+    def test_the_locks_of_a_killed_git_are_removed_and_no_others(self):
+        others = []
+
         def dies(worktree, **_):
             write("a.txt", "first\n")(worktree)
-            lock = Path(self.git("rev-parse", "--absolute-git-dir", cwd=worktree)) / "index.lock"
-            lock.write_bytes(b"")
-            os.utime(lock, (time.time() - 60, time.time() - 60))
+            self.leave_lock(self.git("rev-parse", "--absolute-git-dir", cwd=worktree), "index.lock")
+            shared = self.repo / ".git"
+            self.leave_lock(shared, f"refs/heads/{self.record()['run_branch']}.lock")
+            self.leave_lock(shared, f"refs/agentsitter/parked/{self.run_id()}/t1.lock")
+            others.append(self.leave_lock(shared, "refs/heads/theirs.lock"))
             raise Crash()
         self.sessions = [dies]
         with self.assertRaises(Crash):
@@ -192,6 +203,7 @@ class CrashTest(ResumeCase):
         self.sessions = [write("a.txt", "second\n")]
         self.assertEqual(self.resume(), codes.OK, self.printed)
         self.assertEqual(self.parked(), ["first\n"])
+        self.assertTrue(others[0].exists())
 
     def test_an_approval_whose_acceptance_was_lost_is_not_taken_over(self):
         self.sessions = [write("a.txt", "first\n")]
@@ -346,6 +358,25 @@ class ApprovalTest(ResumeCase):
         self.resume()
         self.assertEqual(self.statuses(), {"t1": "needs_review"})
         self.assertIn("was not run", self.task("t1")["reason"])
+
+    def test_a_blocked_commit_does_not_hide_that_the_approved_command_was_not_run(self):
+        self.sessions = [self.asks()]
+        self.launch(self.manifest(ONE))
+        self.sign()
+        self.sessions = [self.blocks_a_commit("b.txt")]
+        self.resume()
+        self.assertEqual(self.statuses(), {"t1": "needs_review"})
+        self.assertIn("was not run", self.task("t1")["reason"])
+
+    def test_work_that_was_only_partly_kept_is_not_offered_for_approval(self):
+        def session(worktree, **_):
+            (Path(worktree) / "inner").mkdir()
+            self.git("init", "-q", cwd=Path(worktree) / "inner")
+            return self.blocks_a_commit()(worktree)
+        self.sessions = [session]
+        self.launch(self.manifest(ONE))
+        self.assertEqual(self.statuses(), {"t1": "needs_review"})
+        self.assertIn("nested repository", self.task("t1")["reason"])
 
     def test_the_same_command_blocked_again_is_noticed(self):
         self.sessions = [self.asks()]

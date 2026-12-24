@@ -346,8 +346,11 @@ class Engine:
         """End a task that is in progress without accepting it. A stop on the way is made good later:
         the outcome is on record before the worktree is reset."""
         entry = self.entry(task)
-        entry["closing"] = dict(fields, work_ref=self._park(task) or fields.get("work_ref"), status=status,
-                                reason=reason)
+        work = self._park(task) or fields.get("work_ref")
+        if self._moved_repository and status == "blocked_lane3":
+            status, reason = "needs_review", ("the work holds a nested repository without a commit, so an approval "
+                                              "would only bring back a part of it")
+        entry["closing"] = dict(fields, work_ref=work, status=status, reason=reason)
         self.save()
         self._finish_closing(task)
 
@@ -371,7 +374,7 @@ class Engine:
             entry = self.entry(task)
             if entry["status"] != "in_progress":
                 continue
-            self._clear_stale_lock()
+            self.clear_stale_locks()
             self._require_run_branch()
             if self.git("merge-base", "--is-ancestor", self.accepted, self.ref, ok=(0, 1)).returncode != 0:
                 raise Halt("the run branch no longer holds the last accepted commit")
@@ -392,10 +395,11 @@ class Engine:
                 self.run["interrupted_consults"] = self.run.get("interrupted_consults", 0) + 1
             count = max(entry["retry_count"], self.consulted_attempts(task))
             resume = entry.get("resume")
-            if resume and resume["kind"] == "command" and any(map(self._is_spent, resume["approvals"].values())):
+            used = bool(resume) and any(map(self._is_spent, resume["approvals"].values()))
+            if used and resume["kind"] == "command":
                 # It may have done all of its work or half of it. Nobody but a person can tell.
                 self.close(task, "needs_review", f"{reason}, after an approved command had been started", retry_count=count)
-            elif resume:
+            elif resume and not used:  # a used approval of a commit is over: the task is built again
                 # The stop may have come before the earlier work was put back: then its ref still counts.
                 self.close(task, "blocked_lane3", reason, retry_count=count, request_ids=sorted(resume["approvals"]),
                            work_ref=entry.get("work_ref"))
@@ -403,21 +407,26 @@ class Engine:
                 self.close(task, "ready", reason, retry_count=count)
         self.assert_settled()
 
-    def _clear_stale_lock(self):
-        """Remove the index lock of a git that was killed. We hold the run's lock, so no process of the
-        run is left on POSIX; on Windows a file that is still open cannot be removed."""
-        lock = Path(self.text("rev-parse", "--absolute-git-dir")) / "index.lock"
-        for _ in range(STALE_LOCK_SECONDS * 2):
-            try:
-                if time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS:
-                    lock.unlink()
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                raise Halt(f"the worktree's index is locked by another git ({type(exc).__name__})") from None
-            self.sleep(0.5)
-        if lock.exists():
-            raise Halt("the worktree's index is locked by another git")
+    def clear_stale_locks(self):
+        """Remove the locks that a killed git left on the run's own index, HEAD and refs, and no others.
+
+        We hold the run's lock, so no process of the run is left on POSIX; on Windows a file that is
+        still open cannot be removed."""
+        own = Path(self.text("rev-parse", "--absolute-git-dir"))
+        shared = Path(os.path.join(str(self.worktree), self.text("rev-parse", "--git-common-dir")))
+        for lock in [own / "index.lock", own / "HEAD.lock", shared / (self.ref + ".lock"),
+                     *(shared / PARKED / self.run["run_id"]).glob("*.lock")]:
+            for _ in range(STALE_LOCK_SECONDS * 2 + 2):
+                try:
+                    if time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS:
+                        lock.unlink()
+                except FileNotFoundError:
+                    break
+                except OSError as exc:
+                    raise Halt(f"{lock.name} is held by another git ({type(exc).__name__})") from None
+                self.sleep(0.5)
+            else:
+                raise Halt(f"{lock.name} is held by another git")
 
     # ---- tampering ---------------------------------------------------------------------------
     def _snapshot(self):
@@ -481,9 +490,14 @@ class Engine:
             kinds = sorted({clean_text((action or {}).get("kind") or "unreadable", 40) for action in actions.values()})
             self._closed(task, "needs_review", "asked for an action that an approval cannot resume: "
                          + ", ".join(kinds), request_ids=sorted(actions))
-        commands = sorted(key for key, action in actions.items() if action["kind"] == "command")
+        commands = {key for key, action in actions.items() if action["kind"] == "command"}
+        resume = self.entry(task).get("resume") or {}
         if commands:
-            self._closed(task, "blocked_lane3", "waiting for a signed approval of a command", request_ids=commands)
+            if resume.get("kind") == "command":  # what was approved and not run is still to be done
+                commands |= {key for key, marker in resume["approvals"].items() if not self._is_spent(marker)}
+            self._closed(task, "blocked_lane3", "waiting for a signed approval of a command",
+                         request_ids=sorted(commands))
+        self._require_spent(task, resume)
         # The builder's own commit may stand on an intermediate one. What a person approves is
         # the one commit this task will make on the accepted work.
         self._squash()

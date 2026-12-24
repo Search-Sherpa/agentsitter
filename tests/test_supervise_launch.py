@@ -113,7 +113,9 @@ class LaunchTest(Supervised):
         with mock.patch.object(preflight, "check_hooks", side_effect=second_fails):
             self.assertEqual(self.launch(self.manifest(ONE)), codes.RUN_INCOMPLETE)
         self.assertEqual((os.path.realpath(calls[1]), self.prompts), (os.path.realpath(self.worktree()), []))
-        self.assertEqual(self.record()["status"], "halted")
+        self.assertEqual((self.record()["status"], self.record()["status_reason"]), ("creating", "not in the worktree"))
+        self.sessions = [write("a.txt")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
 
 
 class HarnessHookTest(Supervised):
