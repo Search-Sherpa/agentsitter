@@ -58,10 +58,19 @@ def nothing(worktree, **_):
     return 0
 
 
+# Every run here starts some sixty processes. The Windows machines in CI are too slow at that to do
+# it all within the job's time limit, so there a class can name the tests that matter for Windows:
+# processes, files and signals, and a sample of the rest. All tests run everywhere else.
+WINDOWS_CI = os.name == "nt" and bool(os.environ.get("CI"))
+
+
 class Supervised(unittest.TestCase):
     override = {}
+    on_windows_ci = None  # None: all of them
 
     def setUp(self):
+        if WINDOWS_CI and self.on_windows_ci is not None and self._testMethodName not in self.on_windows_ci:
+            self.skipTest("too slow for the Windows jobs in CI; it runs on the other systems")
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(os.path.realpath(tmp.name))

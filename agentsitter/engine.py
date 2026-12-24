@@ -31,6 +31,7 @@ from .gitpolicy import HEADS
 
 PARKED = "refs/agentsitter/parked/"
 GIT_SECONDS = 900
+STALE_LOCK_SECONDS = 10
 TAIL_BYTES = 6000
 FEEDBACK_CHARS = 12000
 # Some advisor wrappers hand the brief to their CLI as one argument, which the system limits.
@@ -101,6 +102,7 @@ class Engine:
         self._raise_on_stop = False
         self.infra_failures = self.review_failures = 0
         self._trees, self.lock_fd = {}, None
+        self._moved_repository = False
 
     # ---- stopping --------------------------------------------------------------------
     def request_stop(self, reason):
@@ -138,10 +140,12 @@ class Engine:
 
     def _git_raw(self, args, stdin=b""):
         options = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+        # On POSIX a git that outlives this process keeps the run's lock until it ends.
+        held = {"pass_fds": (self.lock_fd,)} if self.lock_fd is not None and os.name != "nt" else {}
         try:
             return subprocess.run(["git", "--no-optional-locks", *options, *args], input=stdin, capture_output=True,
                                   cwd=str(self.worktree), env=dict(self.host_env, **gitscan.GIT_ENV),
-                                  timeout=GIT_SECONDS, **procs.group_options())
+                                  timeout=GIT_SECONDS, **held, **procs.group_options())
         except (OSError, subprocess.SubprocessError) as exc:
             raise Halt(f"git {args[0]} could not run ({type(exc).__name__})") from None
 
@@ -191,6 +195,7 @@ class Engine:
         if self._git_raw(["add", "-A"]).returncode != 0:
             # Git refuses to add a repository that has no commit yet. It can be in no commit of ours.
             self._move_out(self._empty_repositories())
+            self._moved_repository = True
             self.git("add", "-A")
         return self.text("write-tree")
 
@@ -199,6 +204,8 @@ class Engine:
         found = []
         listed = self.git("ls-files", "--others", "--exclude-standard", "--directory", "-z").stdout
         for name in self._names(listed):
+            if (self.worktree / name).is_symlink():
+                continue  # what it points to is not in the worktree
             for folder, inner, files in os.walk(str(self.worktree / name)):
                 if ".git" in inner or ".git" in files:
                     if self._git_raw(["-C", folder, "rev-parse", "-q", "--verify", "HEAD"]).returncode != 0:
@@ -304,20 +311,27 @@ class Engine:
 
     # ---- parking and closing ---------------------------------------------------------------
     def _park(self, task):
-        """Keep the work in the worktree as a commit on the last accepted one, and as a patch.
-        Returns the ref, or None when there is no work."""
-        entry, tree = self.entry(task), self._work_tree()
+        """Keep the work in the worktree. Returns its ref, or None when there is no work."""
+        return self._park_tree(task, self._work_tree())
+
+    def _park_tree(self, task, tree):
+        """Keep a tree as a commit on the last accepted one, and as a patch."""
+        entry = self.entry(task)
         if tree == self._tree(self.accepted):
             return None
-        last = entry.get("parked_ref")
-        if last and self.text("rev-parse", "-q", "--verify", last + "^{tree}", ok=(0, 1)) == tree \
-                and self.text("rev-parse", "-q", "--verify", last + "^", ok=(0, 1)) == self.accepted:
-            return last  # a stop came after this work was parked
+        prefix, name, number = f"{PARKED}{self.run['run_id']}/", task["id"], 1
+        taken = {}
+        for line in self.text("for-each-ref", "--format=%(refname) %(tree) %(parent)", prefix).splitlines():
+            ref, *made_of = line.split(" ")
+            taken[ref] = made_of
+        for ref, made_of in taken.items():
+            if made_of == [tree, self.accepted] and ref[len(prefix):].split(".")[0] == task["id"]:
+                patch = self.run_dir / "artifacts" / f"{ref[len(prefix):]}.patch"
+                entry.update(parked_ref=ref, patch=patch.as_posix() if patch.is_file() else None)
+                return ref  # a stop came after this work was parked
         message = f"Parked work of task {task['id']} in run {self.run['run_id']}\n"
         commit = self.git("commit-tree", tree, "-p", self.accepted, "-F", "-",
                           stdin=message.encode("utf-8")).stdout.decode("ascii").strip()
-        prefix, name, number = f"{PARKED}{self.run['run_id']}/", task["id"], 1
-        taken = self.text("for-each-ref", "--format=%(refname)", prefix).splitlines()
         while prefix + name in taken:  # a task id has no dot, so this cannot be another task's name
             number += 1
             name = f"{task['id']}.{number}"
@@ -357,6 +371,7 @@ class Engine:
             entry = self.entry(task)
             if entry["status"] != "in_progress":
                 continue
+            self._clear_stale_lock()
             self._require_run_branch()
             if self.git("merge-base", "--is-ancestor", self.accepted, self.ref, ok=(0, 1)).returncode != 0:
                 raise Halt("the run branch no longer holds the last accepted commit")
@@ -365,6 +380,13 @@ class Engine:
                 continue
             if entry.pop("restoring", False):
                 self.reset_to_accepted()  # half of the earlier work, perhaps with conflicts; its ref has it whole
+            else:
+                # A stop can come while a check has the committed files deleted, or before staged ones
+                # were written out. What is in the commit and in the index is work as well.
+                self._park_tree(task, self.text("rev-parse", "--verify", self.ref + "^{tree}"))
+                staged = self._git_raw(["write-tree"])
+                if staged.returncode == 0:
+                    self._park_tree(task, staged.stdout.decode("ascii").strip())
             decision = entry.pop("reviewing", None)
             if decision and all(record.get("decision") != decision for record in self._ledger()):
                 self.run["interrupted_consults"] = self.run.get("interrupted_consults", 0) + 1
@@ -380,6 +402,22 @@ class Engine:
             else:
                 self.close(task, "ready", reason, retry_count=count)
         self.assert_settled()
+
+    def _clear_stale_lock(self):
+        """Remove the index lock of a git that was killed. We hold the run's lock, so no process of the
+        run is left on POSIX; on Windows a file that is still open cannot be removed."""
+        lock = Path(self.text("rev-parse", "--absolute-git-dir")) / "index.lock"
+        for _ in range(STALE_LOCK_SECONDS * 2):
+            try:
+                if time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS:
+                    lock.unlink()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise Halt(f"the worktree's index is locked by another git ({type(exc).__name__})") from None
+            self.sleep(0.5)
+        if lock.exists():
+            raise Halt("the worktree's index is locked by another git")
 
     # ---- tampering ---------------------------------------------------------------------------
     def _snapshot(self):
@@ -557,6 +595,7 @@ class Engine:
 
     def _run_task(self, task):
         entry = self.entry(task)
+        self._moved_repository = False
         resume = entry.get("resume") or {}  # it stays on record until the task ends or the approvals are used
         attempts = self.consulted_attempts(task)
         entry["retry_count"] = max(entry["retry_count"], attempts)
@@ -733,6 +772,9 @@ class Engine:
         entry = self.entry(task)
         self._squash()
         tree = self._work_tree()
+        if self._moved_repository:
+            self._closed(task, "needs_review", "the work holds a nested repository without a commit, which no commit "
+                         "can take in; it was moved to the run's folder")
         if tree == self._tree(self.accepted):
             if not task["allow_empty_diff"]:
                 raise _Fix("failed", "the builder changed nothing", "The last session ended without changing any "
@@ -782,6 +824,7 @@ class Engine:
         if resume.get("kind") == "commit":
             # The feature-branch waiver may have let it through, which leaves the approval unused.
             gate.verify(self.state, action, self.cfg, self.host_env, consume=True)
+            self.entry(task).pop("resume", None)  # used up; the caller saves the record
         return commit
 
     def _check_commit_stands(self, task, commit, before, who):

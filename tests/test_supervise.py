@@ -112,6 +112,12 @@ class AcceptTest(Supervised):
 class RefuseTest(Supervised):
     """Every failure, and every missing piece of evidence, ends in something other than `done`."""
 
+    on_windows_ci = {
+        "test_a_failing_check", "test_a_secret_never_stays_on_the_run_branch", "test_a_nested_repository_is_not_accepted",
+        "test_a_repository_without_a_commit_does_not_stop_the_run", "test_reviews_that_are_not_a_plain_approval",
+        "test_a_file_that_is_ignored_only_by_the_rejected_work_is_kept",
+        "test_an_ignored_file_in_the_place_of_a_tracked_one_is_kept"}
+
     def one(self, status, sessions, reviews=(), word="", parked=True, **fields):
         self.sessions, self.reviews = list(sessions), list(reviews)
         code = self.launch(self.manifest(("t1", [], {"max_retries": 0, **fields})))
@@ -209,10 +215,25 @@ class RefuseTest(Supervised):
             inner.mkdir(parents=True)
             helpers.git(inner, "init", "-q")
             return both(write("new/inner/notes", "hours\n"), write("new/a.txt"))(worktree)
-        entry = self.one("failed", [unborn], word="exit code 3", verify=["exit 3"])
+        entry = self.one("needs_review", [unborn], word="nested repository without a commit")
+        self.assertEqual(self.briefs, [])
         self.assertEqual(self.show(entry["parked_ref"] + ":new/a.txt"), "work\n")
         self.assertEqual((self.root / self.run_id() / "artifacts" / "leftover.1" / "new" / "inner" / "notes").read_bytes(),
                          b"hours\n")
+
+    @unittest.skipIf(os.name == "nt", "a link to a folder needs a special right on Windows")
+    def test_nothing_is_moved_out_of_a_folder_that_a_link_points_to(self):
+        outside = self.tmp / "outside" / "theirs"
+        outside.mkdir(parents=True)
+        helpers.git(outside, "init", "-q")
+
+        def session(worktree, **_):
+            (Path(worktree) / "link").symlink_to(outside.parent, target_is_directory=True)
+            (Path(worktree) / "inner").mkdir()
+            helpers.git(Path(worktree) / "inner", "init", "-q")
+            return 0
+        self.one("needs_review", [session], word="nested repository without a commit")
+        self.assertTrue((outside / ".git").is_dir())
 
     def test_a_file_that_is_ignored_only_by_the_rejected_work_is_kept(self):
         self.one("failed", [both(write(".gitignore", "*.data\n"), write("deep/result.data", "hours\n"))],
@@ -340,6 +361,7 @@ class TamperTest(Supervised):
 
 
 class InfrastructureTest(Supervised):
+    on_windows_ci = {"test_a_builder_that_does_nothing_is_tried_again_later_and_costs_no_retry", "test_no_time_left"}
     fake_clock = True
 
     def test_a_builder_that_does_nothing_is_tried_again_later_and_costs_no_retry(self):

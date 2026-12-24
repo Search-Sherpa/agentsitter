@@ -58,6 +58,7 @@ class LaunchTest(Supervised):
 
     def test_every_check_refuses_before_anything_is_made(self):
         self.refused("lane 3", self.manifest(("t1", [], {"verify": ["git push origin x"]})))
+        self.refused("a device", self.manifest(("aux", [], {})))
         self.refused("does not name a commit", base="no-such")
         self.refused("dash", base="--all")
         for branch, word in (("main", "protected"), ("MASTER", "protected"), ("a b", "not a branch name"),

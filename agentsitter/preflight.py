@@ -28,6 +28,7 @@ HARNESS_FILES = {
 HOOK_COMMAND = re.compile(
     r"""^\s*(?:"(?:[^"]*[\\/])?agentsitter(?:\.exe)?"|(?:[^\s"']*[\\/])?agentsitter(?:\.exe)?"""
     r"""|(?:"[^"]*python[^"]*"|[^\s"']*python[^\s"']*)\s+-m\s+agentsitter)\s+hook\s+agent\s*$""", re.IGNORECASE)
+WINDOWS_DEVICE = re.compile(r"con|prn|aux|nul|(?:com|lpt)[0-9]")
 CMD_SPECIAL = re.compile(r'[&|<>^%"!()\r\n]')
 
 
@@ -204,6 +205,9 @@ def load_plan(path, root, cfg, env):
     except manifest_mod.ManifestError as exc:
         raise RunError(str(exc)) from None
     for task in plan["tasks"]:
+        if WINDOWS_DEVICE.fullmatch(task["id"]):
+            raise RunError(f"task {task['id']}: Windows takes files of this name for a device, and the run names "
+                           "files and refs after its tasks")
         if has_credential(task["title"]):
             raise RunError(f"task {task['id']}: the title looks like it holds a credential, and titles go into "
                            "commit messages")
