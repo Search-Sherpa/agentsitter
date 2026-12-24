@@ -408,8 +408,8 @@ class CompletedTest(Base):
             return len(build_data(plan, run, records, cfg)["completed"])
         self.assertEqual([completed(0, max_retries=0), completed(1, max_retries=0)], [1, 0])
         self.assertEqual([completed(2), completed(3)], [1, 0])
-        more = dict(config.defaults(), supervise={"max_retries": 999998})
-        self.assertEqual([completed(3, more), completed(999998, more), completed(999999, more)], [1, 1, 0])
+        more = dict(config.defaults(), supervise={"max_retries": 5})
+        self.assertEqual([completed(3, more), completed(5, more), completed(6, more)], [1, 1, 0])
         run = make_run({"t1": done(retry_count=10 ** 4400)})  # too long to be written out as text
         self.build(make_manifest(("t1", [], {})), run)
         records = report.collect_records(self.state, run)

@@ -111,6 +111,31 @@ DEFAULTS = {
         "plan_must_be_in_repo": True,
         "hook_timeout_seconds": 15,
     },
+    # Host-side runs that a person starts with `agentsitter supervise`.
+    "supervise": {
+        "builder": None,
+        "max_hours": 4.0,
+        "max_consults": 20,
+        "max_retries": 2,
+        "max_infra_failures": 3,
+        "backoff_base_seconds": 30,
+        "backoff_cap_seconds": 300,
+        "task_timeout_seconds": 1800,
+        "verify_timeout_seconds": 300,
+        "min_task_headroom_seconds": 120,
+        "max_review_diff_bytes": 65536,
+        "worktree_root": None,
+        # How to start each builder CLI. The prompt never goes on the command line: it is
+        # the CLI's standard input, or a file whose path is the last argument (`file_arg`).
+        # `harness_hooks: true` is a person's word that the agent hook is wired in, for a
+        # CLI whose settings cannot be checked. A family without an entry cannot build.
+        "builders": {
+            "claude": {"command": ["claude", "-p", "--permission-mode", "acceptEdits"],
+                       "prompt_mode": "stdin", "harness_hooks": False},
+            "codex": {"command": ["codex", "exec", "--sandbox", "workspace-write", "-"],
+                      "prompt_mode": "stdin", "harness_hooks": False},
+        },
+    },
     # Regular expressions for paths (with forward slashes) that are lane 3 to edit
     # or to name in a shell command, on top of the config, the trust anchor, the
     # state, git hooks and this package. Add your harness's settings paths if they differ.
@@ -231,6 +256,75 @@ def validate_auto(section):
             raise ConfigError(f"auto.question_tools cannot overlap governed tools: {name!r}")
 
 
+# Bounds of every whole-number supervise setting. The report counts attempts by max_retries.
+MAX_RETRIES_RANGE = (0, 5)
+SUPERVISE_INTS = {
+    "max_consults": (1, 100), "max_retries": MAX_RETRIES_RANGE, "max_infra_failures": (1, 10),
+    "backoff_base_seconds": (1, 600), "backoff_cap_seconds": (1, 3600), "task_timeout_seconds": (30, 14400),
+    "verify_timeout_seconds": (5, 3600), "min_task_headroom_seconds": (0, 3600),
+    "max_review_diff_bytes": (4096, 524288),
+}
+MAX_RUN_HOURS = 24
+PROMPT_MODES = ("stdin", "file_arg")
+
+
+def check_supervise_int(key, value):
+    minimum, maximum = SUPERVISE_INTS[key]
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ConfigError(f"supervise.{key} must be an integer between {minimum} and {maximum}")
+
+
+def check_max_hours(value):
+    # The comparison is false for NaN, so NaN is refused as well.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= MAX_RUN_HOURS:
+        raise ConfigError(f"supervise.max_hours must be a number above 0 and at most {MAX_RUN_HOURS}")
+
+
+def _validate_builder(family, entry):
+    where = f"supervise.builders.{family}"
+    if family not in FAMILIES:
+        raise ConfigError(f"supervise.builders names unknown family {family!r}")
+    if not isinstance(entry, dict):
+        raise ConfigError(f"{where} must be an object")
+    unknown = set(entry) - {"command", "prompt_mode", "harness_hooks"}
+    if unknown:
+        raise ConfigError(f"unknown {where} keys: {', '.join(sorted(map(str, unknown)))}")
+    command = entry.get("command")
+    if not isinstance(command, list) or not command or not all(
+            isinstance(word, str) and word.strip() and not any(ord(char) < 32 for char in word) for word in command):
+        raise ConfigError(f"{where}.command must be a non-empty list of non-empty strings")
+    if entry.get("prompt_mode") not in PROMPT_MODES:
+        raise ConfigError(f"{where}.prompt_mode must be one of {', '.join(PROMPT_MODES)}")
+    if not isinstance(entry.get("harness_hooks", False), bool):
+        raise ConfigError(f"{where}.harness_hooks must be true or false")
+
+
+def validate_supervise(section):
+    """The supervise section fails closed: a wrong shape is an error, never a silent default."""
+    if not isinstance(section, dict):
+        raise ConfigError("supervise must be an object")
+    unknown = set(section) - set(DEFAULTS["supervise"])
+    if unknown:
+        raise ConfigError(f"unknown supervise keys: {', '.join(sorted(map(str, unknown)))}")
+    missing = set(DEFAULTS["supervise"]) - set(section)
+    if missing:
+        raise ConfigError(f"missing supervise keys: {', '.join(sorted(missing))}")
+    if section["builder"] is not None and section["builder"] not in FAMILIES:
+        raise ConfigError(f"supervise.builder must be one of {', '.join(FAMILIES)} or null")
+    check_max_hours(section["max_hours"])
+    for key in SUPERVISE_INTS:
+        check_supervise_int(key, section[key])
+    if section["backoff_cap_seconds"] < section["backoff_base_seconds"]:
+        raise ConfigError("supervise.backoff_cap_seconds must not be below supervise.backoff_base_seconds")
+    root = section["worktree_root"]
+    if root is not None and (not isinstance(root, str) or not root.strip() or "\0" in root):
+        raise ConfigError("supervise.worktree_root must be a path or null")
+    if not isinstance(section["builders"], dict):
+        raise ConfigError("supervise.builders must be an object")
+    for family, entry in section["builders"].items():
+        _validate_builder(family, entry)
+
+
 def validate(cfg):
     unknown = set(cfg) - set(DEFAULTS)
     if unknown:
@@ -258,6 +352,7 @@ def validate(cfg):
                 raise ConfigError(f"seats.{builder}.{seat} routes a builder to its own family")
     validate_git(cfg["git"])
     validate_auto(cfg["auto"])
+    validate_supervise(cfg["supervise"])
     if not isinstance(cfg["protected_paths"], list):
         raise ConfigError("protected_paths must be a list of regular expressions")
     for pattern in cfg["protected_paths"]:
