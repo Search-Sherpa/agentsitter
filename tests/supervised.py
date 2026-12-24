@@ -10,7 +10,6 @@ import itertools
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -69,6 +68,7 @@ WINDOWS_CI = os.name == "nt" and bool(os.environ.get("CI"))
 class Supervised(unittest.TestCase):
     override = {}
     on_windows_ci = None  # None: all of them
+    real_advisor = False
 
     def setUp(self):
         if WINDOWS_CI and self.on_windows_ci is not None and self._testMethodName not in self.on_windows_ci:
@@ -133,24 +133,21 @@ class Supervised(unittest.TestCase):
         self.engine = engine
         real = engine.run_process
 
-        def process(argv, cwd, env, log, timeout, stdin_path=None, should_stop=lambda: False, lock_fd=None):
+        def process(argv, cwd, env, log, timeout, stdin_path=None, should_stop=lambda: False, **more):
+            if len(argv) > 2 and argv[2] == "--prompt-file" and not self.real_advisor:
+                self.briefs.append(Path(argv[3]).read_text(encoding="utf-8"))
+                answer = self.reviews.pop(0) if self.reviews else APPROVE
+                answer = answer(cwd) if callable(answer) else answer
+                Path(log).write_bytes((answer or "").encode("utf-8"))
+                return procs.Result(0 if answer is not None else 1, stopped=should_stop())
             if list(argv[:len(engine.argv)]) != engine.argv:
-                return real(argv, cwd, env, log, timeout, stdin_path, should_stop, lock_fd)
+                return real(argv, cwd, env, log, timeout, stdin_path, should_stop, **more)
             self.prompts.append(Path(stdin_path or argv[-1]).read_text(encoding="utf-8"))
             Path(log).write_text("session\n", encoding="utf-8")
             done = self.sessions.pop(0)(cwd, env=env)
             return done if isinstance(done, procs.Result) else procs.Result(done)
 
-        def consult(st, cfg, env, decision, seat, brief, cwd):
-            from agentsitter import consult as module
-            self.briefs.append(brief)
-            answer = self.reviews.pop(0) if self.reviews else APPROVE
-            answer = answer(cwd) if callable(answer) else answer
-            args = subprocess.CompletedProcess([], 0 if answer is not None else 1, answer or "", "")
-            with mock.patch.object(module.subprocess, "run", return_value=args):
-                return module.consult(st, cfg, env, decision, seat, brief, cwd)
-
-        engine.run_process, engine.consult = process, consult
+        engine.run_process = process
         engine.sleep = self.waited.append if getattr(self, "fake_clock", False) else engine.sleep
 
     def launch(self, plan, **options):

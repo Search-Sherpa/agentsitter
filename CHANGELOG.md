@@ -22,6 +22,8 @@ Supervised runs (`agentsitter supervise`), started by a person only.
 - New `supervise` config section with fixed bounds. A manifest's `max_retries` is
   now held to at most 5 through it.
 - New exit code 30: a supervised run ended with tasks that are not done.
+- `approve`, `auto on`, `auto off` and `supervise` also refuse to run in anything a
+  supervised run started, and where `ADVISOR_DEPTH` is not a plain number.
 - `gitscan.scan_commit_range` scans a local range of commits with the checks of
   the push scan.
 

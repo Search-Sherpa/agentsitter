@@ -183,7 +183,8 @@ class TerminalOnlyTest(Supervised):
         for form in self.FORMS:
             args = ["supervise", *[str(plan) if word == "tasks.json" else word for word in form]]
             self.assertEqual(helpers.cli(args, self.env, self.repo).returncode, codes.APPROVE_REFUSED, form)
-            for extra in ({"CLAUDECODE": "1"}, {"GEMINI_CLI": "1"}, {"ADVISOR_DEPTH": "1"}, {"ADVISOR_DEPTH": "x"}):
+            for extra in ({"CLAUDECODE": "1"}, {"GEMINI_CLI": "1"}, {"ADVISOR_DEPTH": "1"}, {"ADVISOR_DEPTH": "x"},
+                          {"ADVISOR_DEPTH": "-1"}, {"AGENTSITTER_SUPERVISE_RUN": "261201010101-aaaa"}):
                 done = helpers.cli_at_terminal(args, dict(self.env, **extra), self.repo)
                 self.assertEqual(done.returncode, codes.APPROVE_REFUSED, (form, extra))
         self.assertEqual(self.git("for-each-ref"), before)

@@ -168,12 +168,11 @@ def _stdin_is_terminal():
 
 
 def _agent_session_reason(cfg):
-    try:
-        depth = int(os.environ.get("ADVISOR_DEPTH", "0") or "0")
-    except ValueError:
-        depth = 1
-    if depth >= 1:
+    depth = os.environ.get("ADVISOR_DEPTH", "0") or "0"
+    if not (depth.isascii() and depth.isdigit()) or int(depth) >= 1:  # as in consult.consult
         return "ADVISOR_DEPTH is set: this is an advisor process"
+    if os.environ.get("AGENTSITTER_SUPERVISE_RUN"):
+        return "AGENTSITTER_SUPERVISE_RUN is set: this is a session of a supervised run"
     markers = [name for name in cfg["family_markers"] if os.environ.get(name)]
     if markers:
         return f"agent session marker {', '.join(sorted(markers))} is set"

@@ -1,5 +1,6 @@
 """Supervised runs: only verified, reviewed work is accepted, and nothing is lost or touched on the way."""
 
+import errno
 import os
 import sys
 import unittest
@@ -114,6 +115,7 @@ class RefuseTest(Supervised):
 
     on_windows_ci = {
         "test_a_failing_check", "test_a_secret_never_stays_on_the_run_branch", "test_a_nested_repository_is_not_accepted",
+        "test_a_nested_repository_is_moved_to_another_drive_as_well",
         "test_a_repository_without_a_commit_does_not_stop_the_run", "test_reviews_that_are_not_a_plain_approval",
         "test_a_file_that_is_ignored_only_by_the_rejected_work_is_kept",
         "test_an_ignored_file_in_the_place_of_a_tracked_one_is_kept"}
@@ -208,6 +210,17 @@ class RefuseTest(Supervised):
         # No commit can hold it, so it is moved to the run's folder and not deleted.
         self.assertTrue((self.root / self.run_id() / "artifacts" / "leftover.1" / "inner" / "README.md").exists())
         self.assertTrue((self.root / self.run_id() / "artifacts" / "leftover.1" / "inner" / ".git").exists())
+
+    def test_a_nested_repository_is_moved_to_another_drive_as_well(self):
+        real = os.rename
+
+        def rename(source, target, **options):
+            if "inner" in str(source) and "leftover" in str(target):
+                raise OSError(errno.EXDEV, "another drive")
+            return real(source, target, **options)
+        with mock.patch.object(os, "rename", rename):
+            self.test_a_nested_repository_is_not_accepted()
+        self.assertFalse((self.worktree() / "inner").exists())
 
     def test_a_repository_without_a_commit_does_not_stop_the_run(self):
         def unborn(worktree, **_):
@@ -332,6 +345,24 @@ class TamperTest(Supervised):
                 self.assertEqual(self.git("show", self.task("t1")["parked_ref"] + ":a.txt"), "work")
                 self.assertEqual(self.git("rev-parse", "HEAD"), before)
                 self.git("config", "--unset", "core.hooksPath", check=False)
+
+    def test_a_worktree_without_its_git_file_never_leads_to_a_repository_above_it(self):
+        above = helpers.make_repo(self.tmp / "trees")
+        index = (above / ".git" / "index").read_bytes()
+
+        def cuts_the_tie(worktree, **_):
+            (Path(worktree) / ".git").unlink()
+            return write("a.txt")(worktree)
+        self.sessions = [cuts_the_tie]
+        self.assertEqual(self.launch(self.manifest(ONE)), codes.RUN_INCOMPLETE)
+        self.assertEqual((self.record()["status"], self.completed()), ("halted", []))
+        self.assertEqual((above / ".git" / "index").read_bytes(), index)
+        lock = above / ".git" / "index.lock"
+        lock.write_bytes(b"")
+        os.utime(lock, (1, 1))
+        self.assertEqual(self.resume(), codes.RUN_INCOMPLETE)
+        self.assertTrue(lock.exists())
+        self.assertTrue((self.worktree() / "a.txt").exists())
 
     def test_a_protected_branch_moved_under_the_run_halts_it(self):
         main = self.git("symbolic-ref", "HEAD")

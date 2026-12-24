@@ -93,12 +93,13 @@ def kill_tree(process, job=None):
         except (OSError, subprocess.SubprocessError):
             pass
     else:
-        _signal_group(process, signal.SIGTERM)
+        groups = _groups(process.pid)  # asked before the first one ends: an orphan has lost its parent
+        _signal_groups(groups, signal.SIGTERM)
         try:
             process.wait(GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             pass
-        _signal_group(process, signal.SIGKILL)
+        _signal_groups(groups | _groups(process.pid), signal.SIGKILL)
     try:
         process.kill()
     except OSError:
@@ -106,24 +107,45 @@ def kill_tree(process, job=None):
     process.wait(GRACE_SECONDS * 6)
 
 
-def _signal_group(process, number):
+def _groups(leader):
+    """The process groups of a child and of everything it started. The child leads its own group.
+
+    `timeout`, which the advisor wrappers use, makes a group of its own, and so do some shells."""
     try:
-        os.killpg(process.pid, number)  # the child leads its group, so the group has its id
-    except OSError:
-        pass
+        listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10).stdout.split()
+        rows = list(zip(*[map(int, listed)] * 3))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {leader}
+    family, grown = {leader}, True
+    while grown:
+        more = {pid for pid, parent, _ in rows if parent in family} - family
+        family, grown = family | more, bool(more)
+    return {leader} | {group for pid, _, group in rows if pid in family} - {os.getpgrp(), 0, 1}
 
 
-def run(argv, cwd, env, log_path, timeout, stdin_path=None, should_stop=lambda: False, lock_fd=None):
+def _signal_groups(groups, number):
+    for group in groups:
+        try:
+            os.killpg(group, number)
+        except OSError:
+            pass
+
+
+def run(argv, cwd, env, log_path, timeout, stdin_path=None, should_stop=lambda: False, lock_fd=None,
+        stderr_path=None):
     """Run `argv` to its end, to its timeout, or until `should_stop()`. OSError when it cannot start.
 
     On POSIX the child also holds `lock_fd`, since it can outlive this process there. On
-    Windows it cannot: its job ends it.
+    Windows it cannot: its job ends it. Errors go to the log as well, unless `stderr_path` is given.
     """
     held = {"pass_fds": (lock_fd,)} if lock_fd is not None and os.name != "nt" else {}
     deadline = time.monotonic() + timeout
-    with open(stdin_path or os.devnull, "rb") as source, open(log_path, "ab") as log:
+    with open(stdin_path or os.devnull, "rb") as source, open(log_path, "ab") as log, \
+            open(stderr_path or os.devnull, "ab") as errors:
         process = subprocess.Popen(list(argv), cwd=str(cwd), env=env, stdin=source, stdout=log,
-                                   stderr=subprocess.STDOUT, shell=False, **held, **group_options())
+                                   stderr=errors if stderr_path else subprocess.STDOUT, shell=False, **held,
+                                   **group_options())
         job = _job(process)
         try:
             while True:
@@ -145,5 +167,5 @@ def run(argv, cwd, env, log_path, timeout, stdin_path=None, should_stop=lambda: 
             if job:
                 job.close()  # also what a child that ended by itself left running
         if os.name != "nt":
-            _signal_group(process, signal.SIGKILL)  # what the child left running in its group
+            _signal_groups({process.pid}, signal.SIGKILL)  # what the child left running in its group
         return Result(code)

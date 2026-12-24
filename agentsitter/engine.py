@@ -19,9 +19,9 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 from . import config, consult as consult_mod, gate, gitscan, hooks, manifest as manifest_mod, procs, report, runs
@@ -34,6 +34,7 @@ GIT_SECONDS = 900
 STALE_LOCK_SECONDS = 10
 TAIL_BYTES = 6000
 FEEDBACK_CHARS = 12000
+NOTHING_LEFT = "the accepted work already holds the whole change of the blocked commit, so nothing is left to commit"
 # Some advisor wrappers hand the brief to their CLI as one argument, which the system limits.
 ARGUMENT_ADVISORS = ("claude", "grok")
 MAX_ARGUMENT_BYTES = 24000 if os.name == "nt" else 120000
@@ -79,7 +80,7 @@ def parse_verdict(output):
 class Engine:
     """One launch or resume of a run. The caller holds the lock and has done the preflight.
 
-    `run_process`, `consult`, `sleep` and `now` are attributes so that tests can replace them.
+    `run_process`, `sleep` and `now` are attributes so that tests can replace them.
     """
 
     def __init__(self, run_dir, run, plan, cfg, env, argv, max_hours, max_consults, out=print):
@@ -90,16 +91,16 @@ class Engine:
         self.ref = HEADS + run["run_branch"]
         self.state = state_mod.for_project(self.worktree, env)
         self.host_env = dict(env)
+        # When the worktree has lost its .git, git must not go on to a repository in a folder above it.
+        self.git_env = dict(env, **gitscan.GIT_ENV, GIT_CEILING_DIRECTORIES=str(self.worktree.parent))
         # No marker of an agent session may reach a child: the family is the one we declare.
         self.child_env = {key: value for key, value in env.items()
                           if key not in cfg["family_markers"] and key != "ADVISOR_DEPTH"}
         self.child_env.update(AGENTSITTER_HOST_FAMILY=run["builder"], ADVISOR_DEPTH="0",
                               AGENTSITTER_SUPERVISE_RUN=run["run_id"])
-        self.run_process, self.consult = procs.run, consult_mod.consult
-        self.sleep, self.now = time.sleep, time.monotonic
+        self.run_process, self.sleep, self.now = procs.run, time.sleep, time.monotonic
         self.deadline = self.now() + max_hours * 3600
         self.stop_reason = ""
-        self._raise_on_stop = False
         self.infra_failures = self.review_failures = 0
         self._trees, self.lock_fd = {}, None
         self._moved_repository = False
@@ -108,19 +109,6 @@ class Engine:
     def request_stop(self, reason):
         """Called by a signal handler: end the run in order, at the next safe point."""
         self.stop_reason = self.stop_reason or reason
-        if self._raise_on_stop:
-            self._raise_on_stop = False
-            raise Stopped(self.stop_reason)
-
-    @contextmanager
-    def _interruptible(self):
-        """Around a wait in which nothing is being changed, so a stop need not wait for its end."""
-        self._raise_on_stop = True
-        try:
-            self._check_stop()
-            yield
-        finally:
-            self._raise_on_stop = False
 
     def _check_stop(self):
         if self.stop_reason:
@@ -144,7 +132,7 @@ class Engine:
         held = {"pass_fds": (self.lock_fd,)} if self.lock_fd is not None and os.name != "nt" else {}
         try:
             return subprocess.run(["git", "--no-optional-locks", *options, *args], input=stdin, capture_output=True,
-                                  cwd=str(self.worktree), env=dict(self.host_env, **gitscan.GIT_ENV),
+                                  cwd=str(self.worktree), env=self.git_env,
                                   timeout=GIT_SECONDS, **held, **procs.group_options())
         except (OSError, subprocess.SubprocessError) as exc:
             raise Halt(f"git {args[0]} could not run ({type(exc).__name__})") from None
@@ -194,8 +182,9 @@ class Engine:
         """Everything in the worktree that git does not ignore, as a tree. Only the index changes."""
         if self._git_raw(["add", "-A"]).returncode != 0:
             # Git refuses to add a repository that has no commit yet. It can be in no commit of ours.
-            self._move_out(self._empty_repositories())
-            self._moved_repository = True
+            empty = self._empty_repositories()
+            self._move_out(empty)
+            self._moved_repository = self._moved_repository or bool(empty)
             self.git("add", "-A")
         return self.text("write-tree")
 
@@ -227,6 +216,17 @@ class Engine:
         self._move_out(self._names(self.git("ls-files", "--others", "--exclude-standard", "--directory", "-z").stdout))
         self.assert_settled()
 
+    def finish_checkout(self):
+        """Make a worktree ready that a stop may have left half made. No task has worked in it yet, so
+        the files in it are git's own and are written again."""
+        self.clear_stale_locks()
+        self._require_run_branch()
+        lock = Path(self.text("rev-parse", "--absolute-git-dir")) / "locked"
+        if lock.is_file() and lock.read_text(encoding="utf-8", errors="replace").strip() == "initializing":
+            self.git("worktree", "unlock", str(self.worktree))  # git's own mark; it would refuse a cleanup
+        self.git("reset", "-q", "--hard", self.accepted)
+        self.reset_to_accepted()
+
     @staticmethod
     def _names(listed):
         return [os.fsdecode(name).rstrip("/") for name in listed.split(b"\0") if name]
@@ -254,11 +254,24 @@ class Engine:
         for name in names:
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.move(str(self.worktree / name), str(folder / name))
+                self._move(self.worktree / name, folder / name)
             except OSError as exc:
                 raise Halt("files that belong to no accepted work could not be moved out of the worktree "
                            f"({type(exc).__name__})") from None
         self.out(f"moved files that git had ignored to {folder.as_posix()}")
+
+    @staticmethod
+    def _move(source, target):
+        try:
+            os.rename(str(source), str(target))
+            return
+        except OSError:
+            pass  # another drive: then the files are copied and the old ones deleted
+        if os.name == "nt":  # which Windows refuses for read-only files, as those of a repository are
+            for folder, _, files in os.walk(str(source)):
+                for name in files:
+                    os.chmod(os.path.join(folder, name), stat.S_IWRITE)
+        shutil.move(str(source), str(target))
 
     def _clean_to(self, commit):
         """Undo what a check did to the worktree of the commit it ran on."""
@@ -357,6 +370,7 @@ class Engine:
     def _finish_closing(self, task):
         entry = self.entry(task)
         self.reset_to_accepted()
+        self._moved_repository = False  # what was said about this task does not hold for the next
         entry.update(entry.pop("closing"))
         for key in ("provisional_sha", "resume", "restoring", "reviewing"):
             entry.pop(key, None)
@@ -420,6 +434,7 @@ class Engine:
                 try:
                     if time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS:
                         lock.unlink()
+                        break
                 except FileNotFoundError:
                     break
                 except OSError as exc:
@@ -551,6 +566,9 @@ class Engine:
                 self.close(task, "needs_review", "the blocked commit no longer applies to the accepted work")
                 continue
             tree = self._work_tree()
+            if tree == self._tree(self.accepted):
+                self.close(task, "needs_review", NOTHING_LEFT, work_ref=entry.get("work_ref"))
+                continue
             self.close(task, "blocked_lane3", "the branch has moved since the last request, so an approval of that "
                        "would not match; a new request is open",
                        request_ids=[gate.open_request(self.state, self._commit_action(tree))])
@@ -641,7 +659,10 @@ class Engine:
                 self._closed(task, "needs_review", "the work that waited for the approval no longer applies to the "
                              "accepted work", work_ref=entry["work_ref"])
             if resume["kind"] == "commit":
-                action = self._commit_action(self._work_tree())
+                tree = self._work_tree()
+                if tree == self._tree(self.accepted):
+                    self._closed(task, "needs_review", NOTHING_LEFT, work_ref=entry.get("work_ref"))
+                action = self._commit_action(tree)
                 if gate.request_id_for(action) not in resume["approvals"]:
                     # Never commit something else on the strength of an approval.
                     self._closed(task, "blocked_lane3", "the branch has moved, so the approval does not match any "
@@ -881,6 +902,19 @@ class Engine:
         return results
 
     # ---- reviewing -----------------------------------------------------------------------------------
+    def _advise(self, task, args, env, timeout):
+        """Run an advisor wrapper as `consult` asks. A stop ends it and all it started, before
+        anything is on record; once it has answered, the record is written whole."""
+        log = self._log(task, "review")
+        errors = log.with_suffix(".err")
+        result = self.run_process(args, self.worktree, env, log, timeout, should_stop=lambda: bool(self.stop_reason),
+                                  lock_fd=self.lock_fd, stderr_path=errors)
+        if result.stopped:
+            raise Stopped(self.stop_reason)
+        output, said = (path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n") if path.is_file() else ""
+                        for path in (log, errors))
+        return consult_mod.TIMED_OUT if result.timed_out else result.exit_code, output, said
+
     def _diff(self, commit):
         """The whole change as text. Attributes in the tree cannot hide a file from it."""
         return self.git("diff-tree", "-p", "--text", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
@@ -932,8 +966,8 @@ class Engine:
         entry["reviewing"] = decision  # so that a consult that a stop cuts off still counts
         self.save()
         try:
-            with self._interruptible():
-                result = self.consult(self.state, cfg, self.child_env, decision, task["seat"], brief, self.worktree)
+            result = consult_mod.consult(self.state, cfg, self.child_env, decision, task["seat"], brief, self.worktree,
+                                         run=lambda *wrapper: self._advise(task, *wrapper))
         except consult_mod.ConsultError as exc:
             self.review_failures += 1
             self._closed(task, "needs_review", f"no review: {exc}")

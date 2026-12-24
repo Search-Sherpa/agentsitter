@@ -8,29 +8,38 @@ import json
 import os
 import secrets
 import signal
-import subprocess
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import codes, config, engine, gate, manifest as manifest_mod, preflight, report, runs, state as state_mod
+from . import codes, config, engine, gate, manifest as manifest_mod, preflight, procs, report, runs
+from . import state as state_mod
 from .display import clean_text, describe_error
 from .runs import RunError
 
 STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP")
 
 
-def _change_worktrees(root, *args):
-    """`git worktree add` or `remove`, which may take minutes in a big repository."""
+def _change_worktrees(root, run_dir, env, lock_fd, *args):
+    """`git worktree add` or `remove`, which may take minutes in a big repository.
+
+    It holds the run's lock like every other child, so that no resume meets it at work."""
     options = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+    fd, log = tempfile.mkstemp(dir=str(run_dir), prefix=".worktree-", suffix=".log")
+    os.close(fd)
     try:
-        done = subprocess.run(["git", "-C", str(root), *options, "worktree", *args], stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=engine.GIT_SECONDS)
-    except (OSError, subprocess.SubprocessError) as exc:
+        done = procs.run(["git", "-C", str(root), *options, "worktree", *args], root, env, log, engine.GIT_SECONDS,
+                         lock_fd=lock_fd)
+        said = Path(log).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
         raise RunError(f"git worktree {args[0]} could not run ({type(exc).__name__})") from None
-    if done.returncode != 0:
-        raise RunError(f"git worktree {args[0]} failed: {clean_text(done.stderr.decode('utf-8', 'replace'), 300)}")
+    finally:
+        Path(log).unlink(missing_ok=True)
+    if not done.ok:
+        raise RunError(f"git worktree {args[0]} " + ("ran out of time" if done.timed_out
+                                                     else f"failed: {clean_text(said, 300)}"))
 
 
 def _registered(root):
@@ -40,7 +49,7 @@ def _registered(root):
             if line.startswith("worktree ")]
 
 
-def _create_worktree(root, run, again=False):
+def _create_worktree(root, run, run_dir, env, lock_fd, again=False):
     """Make the run's branch and worktree. `again`: finish what a stop left undone; no task has begun.
 
     A branch that is there already is someone else's, unless its name holds this run's id."""
@@ -51,7 +60,8 @@ def _create_worktree(root, run, again=False):
     there = again and preflight.git_text(root, "for-each-ref", "--format=%(objectname)", engine.HEADS + branch)[1]
     if there and (run["run_id"] not in branch or there != run["base_sha"]):
         raise RunError(f"the branch {_plain(branch)} exists, and the run cannot tell whether it made it. Start a new run")
-    _change_worktrees(root, "add", "-q", *([path, branch] if there else ["-b", branch, path, run["base_sha"]]))
+    _change_worktrees(root, run_dir, env, lock_fd, "add", "-q",
+                      *([path, branch] if there else ["-b", branch, path, run["base_sha"]]))
 
 
 def _ask(question):
@@ -150,7 +160,7 @@ def launch(cwd, cfg, env, manifest_path, builder=None, branch=None, base=None, m
                "manifest_sha256": manifest_mod.snapshot_digest(plan), "status": "creating", "status_reason": "",
                "tasks": {}}
         runs.save_run(run_dir, run)
-        _create_worktree(root, run)
+        _create_worktree(root, run, run_dir, env, lock_fd)
         out(f"run {run_id} started; stop it with Ctrl+C")
         return _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, lambda _: None, lock_fd)
 
@@ -189,7 +199,7 @@ def resume(cwd, cfg, env, run_id, max_hours=None, max_consults=None, retry=(), y
         if not _confirmed(out, yes, ask):
             return codes.APPROVE_REFUSED
         if run["status"] == "creating":
-            _create_worktree(root, run, again=True)
+            _create_worktree(root, run, run_dir, env, lock_fd, again=True)
         return _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare,
                       lambda running: _make_ready(running, retry), lock_fd)
 
@@ -272,8 +282,7 @@ def _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, ma
             preflight.check_hooks(running.worktree)
             preflight.check_verify_lanes(plan, running.worktree, cfg, env)
             if run["status"] == "creating":
-                running.clear_stale_locks()
-                running.reset_to_accepted()  # a stop may have come in the middle of the checkout
+                running.finish_checkout()  # a stop may have come in the middle of it
             running.recover("the run was interrupted")
             run.update(status="running", status_reason="")
             make_ready(running)
@@ -317,7 +326,7 @@ def cleanup(cwd, env, run_id, out=print):
     root = runs.main_worktree(cwd)
     runs_root = runs.runs_root(root, env)
     run_dir = runs.find_run(runs_root, run_id)
-    with runs.lock(runs_root):
+    with runs.lock(runs_root) as lock_fd:
         run, _ = runs.load_run(run_dir)
         worktree = run["worktree"]
         own = os.path.realpath(worktree)
@@ -331,7 +340,7 @@ def cleanup(cwd, env, run_id, out=print):
                                    "nothing was removed")
                 if preflight.git_text(worktree, "status", "--porcelain", "--untracked-files=all")[1]:
                     raise RunError("the worktree has changes that are not committed; nothing was removed")
-            _change_worktrees(root, "remove", worktree)
+            _change_worktrees(root, run_dir, env, lock_fd, "remove", worktree)
         run.update(status="cleaned", status_reason="")
         runs.save_run(run_dir, run)
     out(f"removed the worktree of run {run_id}. Kept: the branch {_plain(str(run.get('run_branch')))}, the refs under "

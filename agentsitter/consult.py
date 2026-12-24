@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -131,7 +132,37 @@ def _text(value):
     return value.decode("utf-8", "replace") if isinstance(value, bytes) else value
 
 
-def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None):
+def _run_wrapper(args, env, timeout):
+    """(exit code, stdout, stderr) of one advisor wrapper."""
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=env, timeout=timeout)
+        return done.returncode, done.stdout, done.stderr
+    except subprocess.TimeoutExpired as exc:
+        return TIMED_OUT, _text(exc.stdout), _text(exc.stderr)
+
+
+def _write_receipt(path, receipt):
+    """In one step, so that a stop at any moment leaves no half of a receipt."""
+    fd, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.stem}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        for attempt in range(5):
+            try:
+                os.replace(temporary, str(path))
+                return
+            except PermissionError:  # on Windows another program can hold the old one open for a moment
+                if attempt == 4:
+                    raise
+                time.sleep(0.1 * (attempt + 1))
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_wrapper):
+    """Ask one advisor and put the answer on record. `run` starts the wrapper, as `_run_wrapper` does."""
     raw_depth = env.get("ADVISOR_DEPTH", "0") or "0"
     # Anything but plain digits is treated as nested: an unreadable depth is not depth zero.
     depth = int(raw_depth) if raw_depth.isascii() and raw_depth.isdigit() else 1
@@ -179,12 +210,7 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None):
         run_env[f"ASK_{advisor.upper()}_TIMEOUT"] = str(timeout)
         if model:
             run_env[f"ASK_{advisor.upper()}_MODEL"] = str(model)
-        try:
-            done = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                  env=run_env, timeout=timeout + 60)
-            exit_code, output, stderr = done.returncode, done.stdout, done.stderr
-        except subprocess.TimeoutExpired as exc:
-            exit_code, output, stderr = TIMED_OUT, _text(exc.stdout), _text(exc.stderr)
+        exit_code, output, stderr = run(args, run_env, timeout + 60)
     finally:
         shutil.rmtree(brief_dir, ignore_errors=True)
 
@@ -201,8 +227,6 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None):
     if status == "verdict":
         receipt = {"decision": decision, "seat": seat, "builder": builder, "advisor": advisor, "model": model,
                    "verdict": verdict, "output_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest()}
-        # open() rather than Path.write_text: its newline argument needs Python 3.10.
-        with open(_receipt_path(state, decision), "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        _write_receipt(_receipt_path(state, decision), receipt)
     return ConsultResult(codes.OK if status == "verdict" else codes.CONSULT_FAILED,
                          status, advisor, verdict, output, stderr)

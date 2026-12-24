@@ -790,8 +790,9 @@ Read this before you rely on it.
   - Logs, prompts, parked commits and patches can hold what a builder printed or
     wrote, a secret included. They stay on this computer. Do not push
     `refs/agentsitter/`.
-  - `AGENTSITTER_SUPERVISE_RUN` is set for the builder as information. Nothing
-    relies on it.
+  - `AGENTSITTER_SUPERVISE_RUN` is set for everything a run starts. The commands
+    that belong to you refuse to run where it is set. Like the other checks of
+    the session, that is a tripwire: a process can remove the variable.
 - The terminal check and the real passphrase prompt in `agentsitter approve`
   cannot be exercised by the automated tests. They were checked by hand once,
   on Windows 11 with OpenSSH for Windows 9.5 in PowerShell: the prompt was

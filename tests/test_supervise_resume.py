@@ -2,6 +2,7 @@
 
 import os
 import signal
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -137,6 +138,49 @@ class CrashTest(ResumeCase):
                 self.assertEqual(self.resume(), codes.OK, self.printed)
                 self.assertEqual(self.completed(), ["t1"])
 
+    def test_git_holds_the_lock_and_cannot_outlive_the_run_while_it_makes_the_worktree(self):
+        real, held = supervise.procs.run, []
+
+        def run(argv, *args, **options):
+            held.append(("worktree" in argv, options.get("lock_fd")))
+            return real(argv, *args, **options)
+        self.sessions = [write("a.txt")]
+        with mock.patch.object(supervise.procs, "run", run):
+            self.assertEqual(self.launch(self.manifest(ONE)), codes.OK, self.printed)
+            supervise.cleanup(self.repo, self.env, self.run_id(), out=self.printed.append)
+        self.assertEqual(sum(worktree for worktree, _ in held), 2)  # the add and the remove
+        self.assertNotIn(None, [lock_fd for _, lock_fd in held])
+        self.assertEqual([path.name for path in (self.root / self.run_id()).glob(".worktree-*")], [])
+
+    def test_a_worktree_that_git_had_not_finished_is_finished_and_can_be_cleaned_up(self):
+        real = supervise._change_worktrees
+
+        def dies_early(*args):
+            real(*args)
+            own = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree()))
+            (own / "locked").write_text("initializing", encoding="utf-8")  # as git leaves it until its end
+            (own / "index").unlink()
+            raise Crash()
+        with mock.patch.object(supervise, "_change_worktrees", dies_early), self.assertRaises(Crash):
+            self.launch(self.manifest(ONE))
+        self.sessions = [write("a.txt")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual(list((self.root / self.run_id() / "artifacts").glob("leftover.*")), [])
+        self.assertEqual(supervise.cleanup(self.repo, self.env, self.run_id(), out=self.printed.append), codes.OK)
+
+    def test_a_worktree_that_a_person_locked_stays_locked(self):
+        real = supervise._change_worktrees
+
+        def dies_after(*args):
+            real(*args)
+            self.git("worktree", "lock", "--reason", "mine", str(self.worktree()))
+            raise Crash()
+        with mock.patch.object(supervise, "_change_worktrees", dies_after), self.assertRaises(Crash):
+            self.launch(self.manifest(ONE))
+        self.sessions = [write("a.txt")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertIn("locked mine", self.git("worktree", "list", "--porcelain"))
+
     def test_a_branch_somebody_else_made_is_never_taken_over(self):
         def ask(_):
             self.git("branch", "mine")  # after the check, before the start
@@ -205,6 +249,18 @@ class CrashTest(ResumeCase):
         self.assertEqual(self.parked(), ["first\n"])
         self.assertTrue(others[0].exists())
 
+    def test_a_lock_that_is_removed_in_the_last_round_is_not_called_held(self):
+        self.sessions = [write("a.txt")]
+        self.launch(self.manifest(ONE))
+        lock = self.leave_lock(self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree()), "index.lock")
+        made = lock.stat().st_mtime
+        rounds = engine.STALE_LOCK_SECONDS * 2 + 2
+        times = iter([made] * (rounds - 1) + [made + engine.STALE_LOCK_SECONDS + 1] * 9)
+        self.engine.sleep = lambda _: None
+        with mock.patch.object(engine.time, "time", lambda: next(times)):
+            self.engine.clear_stale_locks()
+        self.assertFalse(lock.exists())
+
     def test_an_approval_whose_acceptance_was_lost_is_not_taken_over(self):
         self.sessions = [write("a.txt", "first\n")]
         with mock.patch.object(engine.Engine, "_accept", side_effect=Crash()), self.assertRaises(Crash):
@@ -250,7 +306,7 @@ class SignalTest(ResumeCase):
     def test_a_stop_during_a_review_does_not_wait_for_it_and_accepts_nothing(self):
         def answer(_):
             signal.raise_signal(signal.SIGINT)
-            raise AssertionError("the review went on")
+            return APPROVE  # what a stopped advisor had written by then counts for nothing
         self.sessions, self.reviews = [write("a.txt")], [answer]
         self.launch(self.manifest(ONE))
         self.assertEqual((self.record()["status"], self.statuses(), self.completed()), ("stopped", {"t1": "ready"}, []))
@@ -261,6 +317,53 @@ class SignalTest(ResumeCase):
         self.assertIn("consult budget", self.record()["status_reason"])
         self.sessions = [write("a.txt")]
         self.assertEqual(self.resume(max_consults=2), codes.OK, self.printed)
+
+    def test_a_stop_ends_the_advisor_and_everything_it_started(self):
+        """With the real wrapper, whose `timeout` puts the advisor in a process group of its own."""
+        folder, pulse = self.tmp / "slow", self.tmp / "pulse"
+        folder.mkdir()
+        script = folder / "codex"
+        script.write_bytes(b'#!/usr/bin/env bash\nfor i in $(seq 600); do printf x >> "$PULSE"; sleep 0.1; done\n')
+        os.chmod(script, 0o755)
+        self.env.update(PATH=str(folder) + os.pathsep + self.env["PATH"], PULSE=pulse.as_posix())
+        self.real_advisor, self.sessions, prepare = True, [write("a.txt")], self.prepare
+
+        def beats():
+            return pulse.stat().st_size if pulse.exists() else 0
+
+        def stops_when_it_works(running):
+            prepare(running)
+
+            def watch():
+                for _ in range(600):
+                    if beats() > 2:
+                        break
+                    time.sleep(0.05)
+                running.request_stop("stopped by a test")
+            threading.Thread(target=watch, daemon=True).start()
+        self.prepare = stops_when_it_works
+        self.launch(self.manifest(ONE))
+        ended = beats()
+        time.sleep(1)
+        self.assertGreater(ended, 2)
+        self.assertEqual(beats(), ended, "the advisor is still at work")
+        self.assertEqual((self.record()["status"], self.statuses()), ("stopped", {"t1": "ready"}))
+        self.assertEqual((self.worktree_state().records("consults"), self.record()["interrupted_consults"]), ([], 1))
+        self.assertEqual(list((Path(self.worktree_state().root) / "receipts").glob("*")), [])
+
+    def test_a_real_advisor_s_answer_is_read_without_its_error_output(self):
+        folder = self.tmp / "talks"
+        folder.mkdir()
+        script = folder / "codex"
+        script.write_bytes(b'#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; '
+                           b'shift; done\nprintf "VERDICT: APPROVE\\n- Fine." > "$out"\n')
+        os.chmod(script, 0o755)
+        noise = folder / "noise"
+        noise.write_bytes(b'echo "a warning" >&2\n')  # every bash says this first, as one with a bad locale does
+        self.env.update(PATH=str(folder) + os.pathsep + self.env["PATH"], BASH_ENV=noise.as_posix())
+        self.real_advisor, self.sessions = True, [write("a.txt")]
+        self.assertEqual(self.launch(self.manifest(ONE)), codes.OK, self.printed)
+        self.assertEqual(self.completed(), ["t1"])
 
     def test_the_lock_is_free_again_after_every_ending(self):
         self.sessions = [write("a.txt")]
@@ -561,6 +664,36 @@ class ApprovalTest(ResumeCase):
         self.assertEqual(self.resume(), codes.OK, self.printed)
         self.assertEqual(self.completed(), ["t1", "t2"])
         self.assertEqual([self.show(f"{self.head()}:{name}") for name in ("a.txt", "c.txt")], ["work\n", "work\n"])
+
+    def test_what_one_task_left_out_does_not_count_against_another(self):
+        def unborn(worktree, **_):
+            (Path(worktree) / "inner").mkdir()
+            self.git("init", "-q", cwd=Path(worktree) / "inner")
+            return write("d.txt")(worktree)
+        self.sessions = [self.blocks_a_commit(), write("c.txt"), unborn]
+        self.launch(self.manifest(ONE, ("t2", [], {}), ("t3", [], {})))
+        self.assertEqual(self.statuses(), {"t1": "blocked_lane3", "t2": "done", "t3": "needs_review"})
+        self.assertIn("nested repository", self.task("t3")["reason"])
+        self.assertIn("new request", self.task("t1")["reason"])
+
+    def test_no_approval_is_asked_for_a_commit_that_has_nothing_left_in_it(self):
+        self.sessions = [self.blocks_a_commit(), write("a.txt")]  # both make the same change
+        self.launch(self.manifest(ONE, ("t2", [], {})))
+        self.assertEqual(self.statuses(), {"t1": "needs_review", "t2": "done"})
+        self.assertIn("nothing is left to commit", self.task("t1")["reason"])
+        self.assert_settled()
+
+    def test_an_approved_commit_that_another_task_made_needless_goes_to_a_person(self):
+        def more(worktree, **_):
+            write("b.txt")(worktree)
+            return self.blocks_a_commit("a.txt")(worktree)
+        self.sessions = [more, self.blocks_a_commit("a.txt")]
+        self.launch(self.manifest(ONE, ("t2", [], {"allow_empty_diff": True})))
+        self.sign("t1")
+        self.sign("t2")
+        self.resume()
+        self.assertEqual(self.statuses(), {"t1": "done", "t2": "needs_review"})
+        self.assertIn("nothing is left to commit", self.task("t2")["reason"])
 
     def test_of_two_approved_commits_the_second_needs_a_new_approval(self):
         self.sessions = [self.blocks_a_commit("a.txt"), self.blocks_a_commit("b.txt")]
