@@ -217,15 +217,24 @@ class Engine:
         self.assert_settled()
 
     def finish_checkout(self):
-        """Make a worktree ready that a stop may have left half made. No task has worked in it yet, so
-        the files in it are git's own and are written again."""
+        """Make a worktree ready that a stop may have left half made. No task has worked in it yet, but
+        a person may have: a file that is not as git would write it is moved away, never overwritten."""
         self.clear_stale_locks()
         self._require_run_branch()
-        lock = Path(self.text("rev-parse", "--absolute-git-dir")) / "locked"
-        if lock.is_file() and lock.read_text(encoding="utf-8", errors="replace").strip() == "initializing":
-            self.git("worktree", "unlock", str(self.worktree))  # git's own mark; it would refuse a cleanup
-        self.git("reset", "-q", "--hard", self.accepted)
-        self.reset_to_accepted()
+        own = Path(self.text("rev-parse", "--absolute-git-dir"))
+        lock = own / "locked"  # git's own mark while it makes a worktree; it would refuse a cleanup
+        marked = lock.is_file() and lock.read_text(encoding="utf-8", errors="replace").strip() == "initializing"
+        if marked or not (own / "index").exists():  # git writes the index when all files are there
+            if self.text("rev-parse", "--verify", "HEAD") != self.accepted:
+                raise Halt("the run branch is not at the last accepted commit")
+            self.git("read-tree", self.accepted)
+            self._git_raw(["update-index", "-q", "--refresh"])
+            differ = self._names(self.git("diff-files", "--name-only", "-z").stdout)  # and those not there yet
+            self._move_out(filter(None, map(self._in_the_way, differ)))
+            self.reset_to_accepted()
+            if marked:
+                self.git("worktree", "unlock", str(self.worktree))
+        self.assert_settled()
 
     @staticmethod
     def _names(listed):
@@ -258,7 +267,7 @@ class Engine:
             except OSError as exc:
                 raise Halt("files that belong to no accepted work could not be moved out of the worktree "
                            f"({type(exc).__name__})") from None
-        self.out(f"moved files that git had ignored to {folder.as_posix()}")
+        self.out(f"moved files that no commit holds to {folder.as_posix()}")
 
     @staticmethod
     def _move(source, target):
@@ -266,11 +275,16 @@ class Engine:
             os.rename(str(source), str(target))
             return
         except OSError:
-            pass  # another drive: then the files are copied and the old ones deleted
-        if os.name == "nt":  # which Windows refuses for read-only files, as those of a repository are
+            pass  # another drive: then everything is copied and the old files are deleted
+        # That is refused in a read-only folder, and on Windows for a read-only file, as those of
+        # a repository are. A link is left alone: the change would be made to what it points to.
+        places = [str(source)] if os.name == "nt" else []
+        if source.is_dir() and not source.is_symlink():
             for folder, _, files in os.walk(str(source)):
-                for name in files:
-                    os.chmod(os.path.join(folder, name), stat.S_IWRITE)
+                places += [folder] + ([os.path.join(folder, name) for name in files] if os.name == "nt" else [])
+        for place in places:
+            if not os.path.islink(place):
+                os.chmod(place, stat.S_IMODE(os.stat(place).st_mode) | stat.S_IWUSR)
         shutil.move(str(source), str(target))
 
     def _clean_to(self, commit):
@@ -904,13 +918,12 @@ class Engine:
     # ---- reviewing -----------------------------------------------------------------------------------
     def _advise(self, task, args, env, timeout):
         """Run an advisor wrapper as `consult` asks. A stop ends it and all it started, before
-        anything is on record; once it has answered, the record is written whole."""
+        anything is on record. An answer that is on record counts, whatever comes after it."""
         log = self._log(task, "review")
         errors = log.with_suffix(".err")
         result = self.run_process(args, self.worktree, env, log, timeout, should_stop=lambda: bool(self.stop_reason),
                                   lock_fd=self.lock_fd, stderr_path=errors)
-        if result.stopped:
-            raise Stopped(self.stop_reason)
+        self._check_stop()  # also for one that ended by itself at that moment: nothing is on record yet
         output, said = (path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n") if path.is_file() else ""
                         for path in (log, errors))
         return consult_mod.TIMED_OUT if result.timed_out else result.exit_code, output, said
@@ -984,7 +997,6 @@ class Engine:
         self.review_failures = 0 if result.status == "verdict" else self.review_failures + 1
         if verdict == "APPROVE":
             return entry["review"]
-        self._check_stop()  # an advisor that a stop ended gave no answer, which says nothing about the work
         if verdict == "CHANGES_REQUESTED":
             raise _Fix("needs_review", "the reviewer still asks for changes",
                        "A reviewer read your change and asks for corrections. Check each point against the code and "

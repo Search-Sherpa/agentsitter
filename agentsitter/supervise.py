@@ -51,17 +51,19 @@ def _registered(root):
 
 def _create_worktree(root, run, run_dir, env, lock_fd, again=False):
     """Make the run's branch and worktree. `again`: finish what a stop left undone; no task has begun.
+    Returns False when the worktree was there already.
 
     A branch that is there already is someone else's, unless its name holds this run's id."""
     branch, path = run["run_branch"], run["worktree"]
     if again and os.path.realpath(path) in _registered(root):
-        return
+        return False
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     there = again and preflight.git_text(root, "for-each-ref", "--format=%(objectname)", engine.HEADS + branch)[1]
     if there and (run["run_id"] not in branch or there != run["base_sha"]):
         raise RunError(f"the branch {_plain(branch)} exists, and the run cannot tell whether it made it. Start a new run")
     _change_worktrees(root, run_dir, env, lock_fd, "add", "-q",
                       *([path, branch] if there else ["-b", branch, path, run["base_sha"]]))
+    return True
 
 
 def _ask(question):
@@ -160,9 +162,9 @@ def launch(cwd, cfg, env, manifest_path, builder=None, branch=None, base=None, m
                "manifest_sha256": manifest_mod.snapshot_digest(plan), "status": "creating", "status_reason": "",
                "tasks": {}}
         runs.save_run(run_dir, run)
-        _create_worktree(root, run, run_dir, env, lock_fd)
+        new = _create_worktree(root, run, run_dir, env, lock_fd)
         out(f"run {run_id} started; stop it with Ctrl+C")
-        return _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, lambda _: None, lock_fd)
+        return _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, lambda _: None, lock_fd, new)
 
 
 def resume(cwd, cfg, env, run_id, max_hours=None, max_consults=None, retry=(), yes=False, out=print, ask=_ask,
@@ -198,10 +200,9 @@ def resume(cwd, cfg, env, run_id, max_hours=None, max_consults=None, retry=(), y
             reviewers, preflight.git_warnings(root), cfg["supervise"])
         if not _confirmed(out, yes, ask):
             return codes.APPROVE_REFUSED
-        if run["status"] == "creating":
-            _create_worktree(root, run, run_dir, env, lock_fd, again=True)
+        new = run["status"] == "creating" and _create_worktree(root, run, run_dir, env, lock_fd, again=True)
         return _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare,
-                      lambda running: _make_ready(running, retry), lock_fd)
+                      lambda running: _make_ready(running, retry), lock_fd, new)
 
 
 def _check_record(run, plan):
@@ -272,8 +273,10 @@ def _signals(running):
             signal.signal(getattr(signal, name), previous)
 
 
-def _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, make_ready, lock_fd):
-    """Run the engine to an end of any kind, settle the run, and leave a report. Returns the exit code."""
+def _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, make_ready, lock_fd, new):
+    """Run the engine to an end of any kind, settle the run, and leave a report. Returns the exit code.
+
+    `new`: this call has just made the worktree, so nobody but git and its hooks has written in it."""
     running = engine.Engine(run_dir, run, plan, cfg, env, argv, hours, consults, out)
     running.lock_fd = lock_fd
     prepare(running)
@@ -281,7 +284,9 @@ def _drive(run_dir, run, plan, cfg, env, argv, hours, consults, out, prepare, ma
         try:
             preflight.check_hooks(running.worktree)
             preflight.check_verify_lanes(plan, running.worktree, cfg, env)
-            if run["status"] == "creating":
+            if new:
+                running.reset_to_accepted()  # a hook of the user's may have written something
+            elif run["status"] == "creating":
                 running.finish_checkout()  # a stop may have come in the middle of it
             running.recover("the run was interrupted")
             run.update(status="running", status_reason="")

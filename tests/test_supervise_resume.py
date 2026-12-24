@@ -127,7 +127,7 @@ class CrashTest(ResumeCase):
         def dies_with_a_lock(root, *args):
             real(root, *args)
             (self.worktree() / "README.md").unlink()
-            self.leave_lock(self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree()), "index.lock")
+            self.leave_lock(self.half_made(), "index.lock")
             raise Crash()
         for dies in (dies_before, dies_after, dies_with_a_lock, branch_only):
             with self.subTest(dies=dies.__name__):
@@ -137,6 +137,13 @@ class CrashTest(ResumeCase):
                 self.sessions = [write("a.txt")]
                 self.assertEqual(self.resume(), codes.OK, self.printed)
                 self.assertEqual(self.completed(), ["t1"])
+
+    def half_made(self):
+        """Take the worktree back to where git is while it writes the files. Returns its git folder."""
+        own = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree()))
+        (own / "locked").write_text("initializing", encoding="utf-8")
+        (own / "index").unlink()
+        return own
 
     def test_git_holds_the_lock_and_cannot_outlive_the_run_while_it_makes_the_worktree(self):
         real, held = supervise.procs.run, []
@@ -157,9 +164,7 @@ class CrashTest(ResumeCase):
 
         def dies_early(*args):
             real(*args)
-            own = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.worktree()))
-            (own / "locked").write_text("initializing", encoding="utf-8")  # as git leaves it until its end
-            (own / "index").unlink()
+            self.half_made()
             raise Crash()
         with mock.patch.object(supervise, "_change_worktrees", dies_early), self.assertRaises(Crash):
             self.launch(self.manifest(ONE))
@@ -167,6 +172,45 @@ class CrashTest(ResumeCase):
         self.assertEqual(self.resume(), codes.OK, self.printed)
         self.assertEqual(list((self.root / self.run_id() / "artifacts").glob("leftover.*")), [])
         self.assertEqual(supervise.cleanup(self.repo, self.env, self.run_id(), out=self.printed.append), codes.OK)
+
+    def test_what_a_person_wrote_in_a_half_made_worktree_is_kept(self):
+        real = supervise._change_worktrees
+
+        def dies_early(*args):
+            real(*args)
+            self.half_made()
+            (self.worktree() / "README.md").write_bytes(b"mine\n")
+            raise Crash()
+        with mock.patch.object(supervise, "_change_worktrees", dies_early), self.assertRaises(Crash):
+            self.launch(self.manifest(ONE))
+        self.sessions = [write("a.txt")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        kept = self.root / self.run_id() / "artifacts" / "leftover.1" / "README.md"
+        self.assertEqual((kept.read_bytes(), (self.worktree() / "README.md").read_bytes()), (b"mine\n", b"seed\n"))
+
+    def test_nothing_a_person_did_in_a_finished_worktree_is_undone(self):
+        def edits():
+            (self.worktree() / "README.md").write_bytes(b"mine\n")
+
+        def commits():
+            edits()
+            self.git("commit", "-q", "-a", "-m", "mine", cwd=self.worktree())
+        for change, word in ((edits, "not clean"), (commits, "not at the last accepted commit")):
+            with self.subTest(change=change.__name__):
+                with mock.patch.object(supervise.preflight, "check_verify_lanes", side_effect=runs.RunError("not now")):
+                    self.launch(self.manifest(ONE))
+                self.assertEqual(self.record()["status"], "creating")
+                change()
+                self.assertEqual(self.resume(), codes.RUN_INCOMPLETE)  # no session is scripted: one would fail
+                self.assertIn(word, self.record()["status_reason"])
+                self.assertEqual((self.worktree() / "README.md").read_bytes(), b"mine\n")
+
+    def test_what_the_user_s_own_checkout_hook_writes_does_not_stop_a_launch(self):
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.write_bytes(b"#!/bin/sh\necho made > made-by-a-hook\n")
+        os.chmod(hook, 0o755)
+        self.sessions = [write("a.txt")]
+        self.assertEqual(self.launch(self.manifest(ONE)), codes.OK, self.printed)
 
     def test_a_worktree_that_a_person_locked_stays_locked(self):
         real = supervise._change_worktrees
@@ -317,6 +361,37 @@ class SignalTest(ResumeCase):
         self.assertIn("consult budget", self.record()["status_reason"])
         self.sessions = [write("a.txt")]
         self.assertEqual(self.resume(max_consults=2), codes.OK, self.printed)
+
+    def test_a_stop_after_an_answer_is_on_record_does_not_undo_the_answer(self):
+        self.sessions, self.reviews = [write("a.txt")], [ESCALATE]
+        real = engine.Engine._check_commit_stands
+
+        def stops(running, task, commit, before, who):
+            real(running, task, commit, before, who)
+            if who == "the advisor":
+                signal.raise_signal(signal.SIGINT)
+        with mock.patch.object(engine.Engine, "_check_commit_stands", stops):
+            self.launch(self.manifest(ONE, ("t2", [], {})))
+        self.assertEqual((self.record()["status"], self.statuses()), ("stopped", {"t1": "needs_review", "t2": "ready"}))
+        self.assertIn("a person to decide", self.task("t1")["reason"])
+
+    def test_an_answer_that_comes_together_with_a_stop_is_not_put_on_record(self):
+        self.sessions, prepare = [write("a.txt")], self.prepare
+
+        def ends_by_itself(running):
+            prepare(running)
+            scripted = running.run_process
+
+            def process(*args, **options):
+                result = scripted(*args, **options)
+                if options.get("stderr_path"):
+                    running.request_stop("stopped by a test")
+                return result
+            running.run_process = process
+        self.prepare = ends_by_itself
+        self.launch(self.manifest(ONE))
+        self.assertEqual((self.statuses(), self.completed()), ({"t1": "ready"}, []))
+        self.assertEqual((self.worktree_state().records("consults"), self.record()["interrupted_consults"]), ([], 1))
 
     def test_a_stop_ends_the_advisor_and_everything_it_started(self):
         """With the real wrapper, whose `timeout` puts the advisor in a process group of its own."""

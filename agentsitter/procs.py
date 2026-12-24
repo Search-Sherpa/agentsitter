@@ -93,13 +93,14 @@ def kill_tree(process, job=None):
         except (OSError, subprocess.SubprocessError):
             pass
     else:
-        groups = _groups(process.pid)  # asked before the first one ends: an orphan has lost its parent
+        # The child is not waited for before the end: until then its id cannot be given to another.
+        seen, deadline = set(), time.monotonic() + GRACE_SECONDS
+        groups = _freeze(process.pid, seen)
         _signal_groups(groups, signal.SIGTERM)
-        try:
-            process.wait(GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            pass
-        _signal_groups(groups | _groups(process.pid), signal.SIGKILL)
+        _signal_groups(groups, signal.SIGCONT)
+        while time.monotonic() < deadline and _groups(process.pid, seen):
+            time.sleep(POLL_SECONDS)
+        _signal_groups(_freeze(process.pid, seen), signal.SIGKILL)
     try:
         process.kill()
     except OSError:
@@ -107,21 +108,39 @@ def kill_tree(process, job=None):
     process.wait(GRACE_SECONDS * 6)
 
 
-def _groups(leader):
-    """The process groups of a child and of everything it started. The child leads its own group.
+def _groups(leader, seen):
+    """The process groups in which the child, or anything it started, is still alive.
 
-    `timeout`, which the advisor wrappers use, makes a group of its own, and so do some shells."""
+    `timeout`, which the advisor wrappers use, makes a group of its own, and so do some shells.
+    `seen` keeps every process found so far, by its id and start: one whose parent has ended is
+    still ours, and one that was given the id of an ended one is not."""
     try:
-        listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="], stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=10).stdout.split()
-        rows = list(zip(*[map(int, listed)] * 3))
+        listed = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "lstart="],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=True,
+                                env=dict(os.environ, LC_ALL="C")).stdout.decode("ascii", "replace")
+        rows = [(int(pid), int(parent), int(group), state, started) for pid, parent, group, state, started in
+                (line.split(None, 4) for line in listed.splitlines() if line.strip())]
     except (OSError, ValueError, subprocess.SubprocessError):
-        return {leader}
-    family, grown = {leader}, True
+        return {leader}  # without `ps` the child's own group is all there is to go by
+    family, grown = {leader} | {pid for pid, _, _, _, started in rows if (pid, started) in seen}, True
     while grown:
-        more = {pid for pid, parent, _ in rows if parent in family} - family
+        more = {pid for pid, parent, _, _, _ in rows if parent in family} - family
         family, grown = family | more, bool(more)
-    return {leader} | {group for pid, _, group in rows if pid in family} - {os.getpgrp(), 0, 1}
+    ours = [row for row in rows if row[0] in family]
+    seen.update((pid, started) for pid, _, _, _, started in ours)
+    return {group for _, _, group, state, _ in ours if not state.startswith("Z")} - {os.getpgrp(), 0, 1}
+
+
+def _freeze(leader, seen):
+    """Halt the whole tree, so that nothing in it can start or regroup a process unseen. Returns its groups."""
+    frozen = set()
+    for _ in range(20):
+        new = _groups(leader, seen) - frozen
+        if not new:
+            break
+        _signal_groups(new, signal.SIGSTOP)
+        frozen |= new
+    return frozen
 
 
 def _signal_groups(groups, number):

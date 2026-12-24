@@ -115,7 +115,7 @@ class RefuseTest(Supervised):
 
     on_windows_ci = {
         "test_a_failing_check", "test_a_secret_never_stays_on_the_run_branch", "test_a_nested_repository_is_not_accepted",
-        "test_a_nested_repository_is_moved_to_another_drive_as_well",
+        "test_read_only_files_folders_and_links_can_move_to_another_drive",
         "test_a_repository_without_a_commit_does_not_stop_the_run", "test_reviews_that_are_not_a_plain_approval",
         "test_a_file_that_is_ignored_only_by_the_rejected_work_is_kept",
         "test_an_ignored_file_in_the_place_of_a_tracked_one_is_kept"}
@@ -221,6 +221,27 @@ class RefuseTest(Supervised):
         with mock.patch.object(os, "rename", rename):
             self.test_a_nested_repository_is_not_accepted()
         self.assertFalse((self.worktree() / "inner").exists())
+
+    def test_read_only_files_folders_and_links_can_move_to_another_drive(self):
+        source, target = self.tmp / "from", self.tmp / "to"
+        for folder in (source / "dir" / "locked", target):
+            folder.mkdir(parents=True)
+        (self.tmp / "outside").write_bytes(b"theirs")
+        for path in (source / "file", source / "dir" / "locked" / "file", self.tmp / "outside"):
+            path.write_bytes(b"x")
+            os.chmod(path, 0o444)
+        mode = (self.tmp / "outside").stat().st_mode
+        if os.name != "nt":  # a link needs a special right on Windows, and a folder has no such mode
+            (source / "dir" / "link").symlink_to(self.tmp / "outside")
+            (source / "dir" / "broken").symlink_to(self.tmp / "nowhere")
+            os.chmod(source / "dir" / "locked", 0o555)
+        with mock.patch.object(os, "rename", side_effect=OSError(errno.EXDEV, "another drive")):
+            for name in ("file", "dir"):
+                engine.Engine._move(source / name, target / name)
+        self.assertEqual(list(source.iterdir()), [])
+        self.assertEqual((target / "dir" / "locked" / "file").read_bytes(), b"x")
+        self.assertEqual((target / "file").read_bytes(), b"x")
+        self.assertEqual((self.tmp / "outside").stat().st_mode, mode)
 
     def test_a_repository_without_a_commit_does_not_stop_the_run(self):
         def unborn(worktree, **_):
@@ -512,6 +533,38 @@ class ProcessTest(Supervised):
         result, _ = self.run_code(start + wait)  # it ends by itself and leaves the other one running
         self.assertTrue(result.ok)
         self.assertTrue(ended())
+
+    @unittest.skipIf(os.name == "nt", "Windows has no process groups; a job holds the whole tree there")
+    def test_a_child_in_a_group_of_its_own_is_ended_even_when_it_ignores_the_first_signal(self):
+        pulse = self.tmp / "pulse"
+        beat = (f"import os, signal, time\nos.setpgid(0, 0)\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"while True:\n open({str(pulse)!r}, 'a').write('x')\n time.sleep(0.05)")
+        start = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {beat!r}]); time.sleep(60)"
+        with mock.patch.object(procs, "GRACE_SECONDS", 1):
+            result, _ = self.run_code(start, should_stop=lambda: pulse.exists() and pulse.stat().st_size > 2)
+        self.assertTrue(result.stopped)
+        before = pulse.stat().st_size
+        engine.time.sleep(0.5)
+        self.assertEqual(pulse.stat().st_size, before)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no process groups; a job holds the whole tree there")
+    def test_only_our_own_processes_are_found(self):
+        child = procs.subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        other = procs.subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            seen = {(other.pid, "another start")}  # its id was ours once
+            self.assertEqual(procs._groups(child.pid, seen), {child.pid})
+            self.assertNotIn(os.getpgrp(), procs._groups(child.pid, seen))
+            child.kill()
+            for _ in range(50):
+                if not procs._groups(child.pid, seen):
+                    break
+                engine.time.sleep(0.1)
+            self.assertEqual(procs._groups(child.pid, seen), set())  # ended, and not yet waited for
+        finally:
+            for process in (child, other):
+                process.kill()
+                process.wait()
 
     @unittest.skipIf(os.name == "nt", "on Windows the child ends with this process")
     def test_a_builder_that_outlives_the_supervisor_keeps_the_lock(self):
