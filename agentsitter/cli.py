@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import auto, codes, config, consult, enforce, gate, hooks, lanes, state
+from . import auto, codes, config, consult, enforce, gate, hooks, lanes, report, runs, state
 
 
 def _fail(message, code):
@@ -18,6 +18,9 @@ def _fail(message, code):
 
 
 def _state(cwd=None):
+    """The state of the project at `cwd`, which a person named with --cwd, or of this directory."""
+    if cwd is not None and not os.path.isdir(cwd):
+        raise UsageError(f"--cwd is not a directory: {cwd}")
     return state.for_project(lanes.project_root(cwd or os.getcwd()), os.environ)
 
 
@@ -131,7 +134,7 @@ summarize = enforce.summarize
 
 def cmd_requests(args):
     items = [{"id": rid, "kind": doc["action"].get("kind", "?"), "summary": summarize(doc["action"])}
-             for rid, doc in gate.pending(_state())]
+             for rid, doc in gate.pending(_state(args.cwd))]
     if args.json:
         print(json.dumps(items))
     elif not items:
@@ -184,7 +187,7 @@ def cmd_approve(args):
     if refusal:
         return _fail(f"approve refused: {refusal}. Approvals are signed by a human in their own terminal; "
                      "nothing was signed.", codes.APPROVE_REFUSED)
-    return approve_request(_state(), cfg, args.request_id, args.key)
+    return approve_request(_state(args.cwd), cfg, args.request_id, args.key)
 
 
 def approve_request(st, cfg, request_id, key=None, confirm=input, out=None, err=None):
@@ -376,6 +379,22 @@ def cmd_auto(args):
     return codes.OK
 
 
+def cmd_report(args):
+    cfg = config.load(os.environ)
+    run_dir = runs.find_run(runs.runs_root(runs.main_worktree(os.getcwd()), os.environ), args.run_id)
+    run, plan = runs.load_run(run_dir)
+    records = report.collect_records(state.for_project(Path(run["worktree"]), os.environ), run)
+    data = report.build_report_data(plan, run, records, cfg)
+    if args.out is None:
+        sys.stdout.write(report.RENDERERS[args.format](data))
+        return codes.OK
+    out = os.path.abspath(os.path.expanduser(args.out))
+    if hooks.protected(out.replace("\\", "/"), cfg, os.environ):
+        return _fail("the report cannot be written over a protected file", codes.USAGE)
+    print(f"wrote {report.write_report(data, out, args.format).as_posix()}")
+    return codes.OK
+
+
 def cmd_hook(args):
     if args.hook_kind == "agent":
         try:
@@ -440,11 +459,13 @@ def build_parser():
 
     p = sub.add_parser("requests", help="list pending approval requests")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--cwd", metavar="DIR", help="project or worktree whose requests to list (default: this one)")
     p.set_defaults(func=cmd_requests)
 
     p = sub.add_parser("approve", help="(approver only) sign one pending request in your own terminal")
     p.add_argument("request_id")
     p.add_argument("--key", help="private signing key (default: approver.signing_key)")
+    p.add_argument("--cwd", metavar="DIR", help="project or worktree the request is from (default: this one)")
     p.set_defaults(func=cmd_approve)
 
     p = sub.add_parser("budget", help="manage the consult budget")
@@ -475,6 +496,12 @@ def build_parser():
     st_p = auto_sub.add_parser("status", help="show autonomous continuation status")
     st_p.add_argument("--json", action="store_true")
     st_p.set_defaults(func=cmd_auto)
+
+    p = sub.add_parser("report", help="show what a supervised run finished, decided and left for you")
+    p.add_argument("run_id", nargs="?", metavar="RUN_ID", help="default: the latest run of this repository")
+    p.add_argument("--format", choices=sorted(report.RENDERERS), default="markdown")
+    p.add_argument("--out", metavar="PATH", help="write the report to a file instead of printing it")
+    p.set_defaults(func=cmd_report)
 
     p = sub.add_parser("hook", help="entry points called by git and agent harnesses")
     hook_sub = p.add_subparsers(dest="hook_kind", metavar="KIND")
@@ -515,5 +542,5 @@ def main(argv=None):
         return _fail(str(exc), codes.USAGE)
     except enforce.CheckpointError as exc:
         return _fail(str(exc), codes.USAGE)
-    except auto.AutoError as exc:
+    except (auto.AutoError, runs.RunError, report.ReportError) as exc:
         return _fail(str(exc), codes.USAGE)
