@@ -38,6 +38,8 @@ NOTHING_LEFT = "the accepted work already holds the whole change of the blocked 
 # Some advisor wrappers hand the brief to their CLI as one argument, which the system limits.
 ARGUMENT_ADVISORS = ("claude", "grok")
 MAX_ARGUMENT_BYTES = 24000 if os.name == "nt" else 120000
+PATHSPEC_SETTINGS = ("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")  # git refuses them with literal
+TREE_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 VERDICT_RE = re.compile(r"[*_]{0,3}VERDICT:[*_ \t]{0,8}(CHANGES_REQUESTED|ESCALATE)\b")
 SENSITIVE_RE = re.compile(
     r"(?:^|/)(?:tests?|specs?|__tests__|\.github|\.gitlab)/|(?:^|/)(?:test_[^/]*|conftest\.py|Makefile|Dockerfile"
@@ -92,7 +94,9 @@ class Engine:
         self.state = state_mod.for_project(self.worktree, env)
         self.host_env = dict(env)
         # When the worktree has lost its .git, git must not go on to a repository in a folder above it.
-        self.git_env = dict(env, **gitscan.GIT_ENV, GIT_CEILING_DIRECTORIES=str(self.worktree.parent))
+        # The commit hook leaves the commits of a run out of its notes: each is reviewed here.
+        self.git_env = dict(env, **gitscan.GIT_ENV, GIT_CEILING_DIRECTORIES=str(self.worktree.parent),
+                            AGENTSITTER_SUPERVISE_RUN=run["run_id"])
         # No marker of an agent session may reach a child: the family is the one we declare.
         self.child_env = {key: value for key, value in env.items()
                           if key not in cfg["family_markers"] and key != "ADVISOR_DEPTH"}
@@ -127,12 +131,15 @@ class Engine:
         return done
 
     def _git_raw(self, args, stdin=b""):
+        return self._git_with(self.git_env, args, stdin)
+
+    def _git_with(self, env, args, stdin=b""):
         options = ["-c", "core.longpaths=true"] if os.name == "nt" else []
         # On POSIX a git that outlives this process keeps the run's lock until it ends.
         held = {"pass_fds": (self.lock_fd,)} if self.lock_fd is not None and os.name != "nt" else {}
         try:
             return subprocess.run(["git", "--no-optional-locks", *options, *args], input=stdin, capture_output=True,
-                                  cwd=str(self.worktree), env=self.git_env,
+                                  cwd=str(self.worktree), env=env,
                                   timeout=GIT_SECONDS, **held, **procs.group_options())
         except (OSError, subprocess.SubprocessError) as exc:
             raise Halt(f"git {args[0]} could not run ({type(exc).__name__})") from None
@@ -180,6 +187,7 @@ class Engine:
 
     def _work_tree(self):
         """Everything in the worktree that git does not ignore, as a tree. Only the index changes."""
+        self._note_staged()
         if self._git_raw(["add", "-A"]).returncode != 0:
             # Git refuses to add a repository that has no commit yet. It can be in no commit of ours.
             empty = self._empty_repositories()
@@ -187,6 +195,70 @@ class Engine:
             self._moved_repository = self._moved_repository or bool(empty)
             self.git("add", "-A")
         return self.text("write-tree")
+
+    def _note_staged(self):
+        """Remember the index as a tree when it holds work that is in no other place.
+
+        A file that was staged, or committed on the way, and is gone from the worktree is dropped
+        from the index by the next `git add -A`. Its content is not in the accepted commit, so it
+        would be in no parked commit either. The tree goes on the run record at once, so that a
+        stop does not lose it. A task that ends without being accepted parks it; see `close`.
+
+        A git command that fails here halts the run: going on would drop what could not be kept."""
+        gone = self.git("diff-files", "--name-only", "--diff-filter=D", "--no-renames", "-z").stdout
+        if not gone:
+            return
+        new = self.git("diff-index", "--cached", "--name-only", "--diff-filter=AMT", "--no-renames", "-z",
+                       self.accepted).stdout
+        only = sorted(set(self._names(gone)) & set(self._names(new)))
+        if not only:
+            return
+        staged = self._git_raw(["write-tree"])
+        # It fails while the index holds a conflict, which the next `git add -A` settles.
+        tree = staged.stdout.decode("ascii", "replace").strip() if staged.returncode == 0 else self._tree_of(only)
+        if tree and tree not in self.run.setdefault("staged_trees", []):
+            self.run["staged_trees"].append(tree)
+            self.save()
+
+    def _tree_of(self, names):
+        """The accepted work plus what the index holds for `names`, as a tree. The index is only read:
+        the tree is put together in an index file of its own. None when the index holds none of them
+        as one settled entry."""
+        # The names are taken as they are, whatever the user's environment says about pathspecs.
+        exact = {key: value for key, value in self.git_env.items() if key not in PATHSPEC_SETTINGS}
+        exact["GIT_LITERAL_PATHSPECS"] = "1"
+        found = self._git_with(exact, ["ls-files", "--stage", "-z", "--", *names])
+        if found.returncode != 0:
+            raise Halt(f"staged files that are gone from the worktree could not be listed (exit {found.returncode})")
+        listed = found.stdout
+        entries = [entry for entry in listed.split(b"\0") if entry and entry.split(b"\t", 1)[0].endswith(b" 0")]
+        if not entries:
+            return None
+        index = self.run_dir / "artifacts" / ".staged.index"
+        leftovers = (index, index.with_name(index.name + ".lock"))
+        env = dict(self.git_env, GIT_INDEX_FILE=str(index))
+        try:
+            for path in leftovers:  # of a run that was killed right here
+                path.unlink(missing_ok=True)
+            steps = (["read-tree", self.accepted], ["update-index", "-z", "--index-info"], ["write-tree"])
+            for step, stdin in zip(steps, (b"", b"\0".join(entries) + b"\0", b"")):
+                done = self._git_with(env, step, stdin)
+                if done.returncode != 0:
+                    raise Halt("staged files that are gone from the worktree could not be kept "
+                               f"(git {step[0]}, exit {done.returncode})")
+            return done.stdout.decode("ascii", "replace").strip()
+        finally:
+            for path in leftovers:
+                path.unlink(missing_ok=True)
+
+    def _staged_trees(self):
+        """(trees, lost): the trees `_note_staged` put on record for the task in progress, and how many
+        of the entries git no longer has, or that are not tree ids at all."""
+        noted = self.run.get("staged_trees")
+        noted = noted if isinstance(noted, list) else [noted]
+        found = [tree for tree in noted if isinstance(tree, str) and TREE_RE.fullmatch(tree)
+                 and self._git_raw(["cat-file", "-e", tree + "^{tree}"]).returncode == 0]
+        return found, len(noted) - len(found) if "staged_trees" in self.run else 0
 
     def _empty_repositories(self):
         """Repositories without a commit that lie in the worktree and are not tracked."""
@@ -373,10 +445,26 @@ class Engine:
         """End a task that is in progress without accepting it. A stop on the way is made good later:
         the outcome is on record before the worktree is reset."""
         entry = self.entry(task)
-        work = self._park(task) or fields.get("work_ref")
+        work = self._park(task)
+        main = {key: entry.get(key) for key in ("parked_ref", "patch")} if work else None
+        # Only now: parking the worktree may have noted one more tree.
+        trees, lost = self._staged_trees()
+        kept = [ref for ref in (self._park_tree(task, tree) for tree in trees) if ref and ref != work]
+        self.run.pop("staged_trees", None)  # on record together with the outcome, below
+        if main:
+            entry.update(main)  # the record names the work of the worktree; the reason names the rest
+        work = work or fields.get("work_ref")
         if self._moved_repository and status == "blocked_lane3":
             status, reason = "needs_review", ("the work holds a nested repository without a commit, so an approval "
                                               "would only bring back a part of it")
+        if (kept or lost) and status == "blocked_lane3":
+            # What would be approved is the worktree, and that is not all of the work.
+            status, reason = "needs_review", "an approval would only bring back a part of the work"
+        if kept:
+            reason = f"{reason}; staged files that were gone from the worktree are kept at {', '.join(kept)}"
+            self.out(f"task {task['id']}: kept staged files that were gone from the worktree at {', '.join(kept)}")
+        if lost:  # said, not halted on: a halt would come back at every resume
+            reason = f"{reason}; {lost} noted tree(s) of staged files are no longer in the repository"
         entry["closing"] = dict(fields, work_ref=work, status=status, reason=reason)
         self.save()
         self._finish_closing(task)
@@ -485,6 +573,10 @@ class Engine:
             self.close(task, "needs_review", reason)
         except Halt:  # then the worktree is left as it is, for a person to look at
             self.entry(task).pop("closing", None)
+            left = self._staged_trees()[0]
+            self.run.pop("staged_trees", None)  # no later task may take them for its own
+            if left:
+                reason += "; staged files that were gone from the worktree are kept as the git trees " + ", ".join(left)
             self.entry(task).update(status="needs_review", reason=reason)
             self.save()
         raise Halt(reason)
@@ -737,7 +829,8 @@ class Engine:
                  "- Nobody can answer questions. Decide, and finish the task.\n"
                  "- Work only in the current directory, a git worktree of its own. Leave your changes in the files: "
                  "they are committed, checked and reviewed after you end. You need not commit.\n"
-                 "- Do not switch or create branches, fetch, push, stash or tag. Any such change ends the whole run.\n"
+                 "- Do not switch or create branches, add a worktree, fetch, push, stash or tag, even where the "
+                 "git rules of this repository allow it. Any such change ends the whole run.\n"
                  "- If a command or an edit is refused as lane 3, do not look for another way. Stop and end.",
                  "# These commands must pass\n" + "\n".join(f"- {command}" for command in task["verify"])]
         if notes:
@@ -1017,6 +1110,7 @@ class Engine:
         entry = self.entry(task)
         for key in ("provisional_sha", "resume", "work_ref"):
             entry.pop(key, None)
+        self.run.pop("staged_trees", None)  # the accepted work is as the builder left it
         entry.update(status="done", reason=None, commit_sha=commit, empty_diff=commit is None,
                      verify_results=results, review=review)
         self.run["accepted_sha"] = head

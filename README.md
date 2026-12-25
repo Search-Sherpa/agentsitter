@@ -227,6 +227,30 @@ For lane 2 the agent sees, for example:
 `npm install left-pad` is lane 2 and needs one cross-family consult on record first. Write the question and its context to a brief file, then run: agentsitter consult --decision sha256:3d2f... --seat architecture --brief-file <file> and retry once you have weighed the verdict.
 ```
 
+### Lines that only read
+
+The rules match text, so words such as `npm publish` in a search, or the path of a
+protected file in a listing, would match as well. They are not asked about a command
+line that can only read. That is decided by an allowlist and for the whole line: every
+command on it must be known to only read (`ls`, `cat`, `grep`, `find` without actions,
+`sed -n '1,20p'`, `Get-Content`, reading git commands, ...) and named by one plain word.
+What may stand outside quotes is an allowlist too, because a POSIX shell and PowerShell
+have to read the line the same way: no redirection to a file (`/dev/null` is fine), no
+`$` or backtick outside single quotes, no brackets, parentheses or braces. One command
+that is not known, and the rules apply to the whole line as before.
+`agentsitter classify -- <command>` and `agentsitter check -- <command>` are questions
+about a command and are treated the same way.
+
+These hold for reading too:
+
+- the config and state folders, the allowed-signers file and the signing key: names may
+  be listed (`ls`, `Get-ChildItem`, not `find`), content may not be read;
+- your own `rules.extra`, and paths you added to `protected_paths`;
+- while autonomous feature-branch git is on, git's own state files.
+
+A blocked command names the rules that matched, so that the part that needs the
+approval can be told from the rest.
+
 ## Autonomous feature-branch git (opt-in)
 
 By default every commit and push is lane 3. If you want an agent to commit and
@@ -308,16 +332,17 @@ else is lane 3.
 
 | Kind | Allowed forms |
 |---|---|
-| Reading | `status`, `diff`, `log`, `show`, `blame`, `grep`, `rev-parse`, `ls-files`, `cat-file` and other read-only commands, without options that run a program or write a file (`--output`, `-O`, `--ext-diff`) |
+| Reading | `status`, `diff`, `log`, `show`, `blame`, `grep`, `rev-parse`, `ls-files`, `cat-file` and other read-only commands, without options that run a program or write a file (`--output`, `-O`, `--ext-diff`, `--textconv`) |
 | Local files and index | `add`, `rm`, `mv`, `restore`, `format-patch` (not `apply`, which can write into `.git` with `--unsafe-paths`), `stash` (`push`, `list`, `show`, `apply`, `pop`), `clean -n`, and `reset` that only unstages (`git reset`, `git reset HEAD [paths]`, `git reset -- paths`) |
 | Branches | `branch` to list or to create a new branch, `checkout <branch>`, `checkout -b <new>`, `checkout -- <paths>`, `switch <branch>`, `switch -c <new>` |
 | Remotes and config | `fetch` without a refspec that writes a ref (not `pull`, which can fast-forward a protected local branch), `remote`, `remote -v`, `remote show`, `remote get-url`, reading `config`, and setting `user.name` or `user.email` |
+| Elsewhere | `git -C <path>` before one of the reading forms above or `fetch`, and `git --version` |
 | Commit | `commit` with `-m`, `-F`, `-a`, `-q`, `-v`, `-s`, `--allow-empty` and paths, left to the `pre-commit` hook. No `--amend`, `-n`, `--no-verify`, `-C` or `-c` |
 | Push | `push [-q] [-u] <allowed remote> <branch or src:dst>...`, left to the `pre-push` hook. No `+`, `--force`, `--tags`, `--all`, `--mirror`, `-o`, `--recurse-submodules` or `--exec` |
 
 These are lane 3 as well, because they hide what git will really run:
 
-- an option before the subcommand other than `--no-pager` (`-c`, `-C`,
+- an option before the subcommand other than `--no-pager` and a reading `-C` (`-c`,
   `--git-dir`, ...);
 - a line that a shell rewrites before git sees it: `$`, a backtick, `{a,b}`, a
   backslash before a space, a quote or another backslash, and a wildcard in an
@@ -326,7 +351,8 @@ These are lane 3 as well, because they hide what git will really run:
   beside a file named `-n`): an unquoted `*`, `?` or `[` at the start of a word
   or after a leading `-`. A `--` does not end this check, because it can be an
   option's value (`git commit -m -- ?n`), so `git add -- *` needs an approval too;
-- git run through another program (`bash -c`, `xargs`, `env`), except programs
+- git run through another program (`bash -c`, `xargs`, `env`), except `rtk proxy` and
+  `env -u GITHUB_TOKEN -u GH_TOKEN` before a reading form or `fetch`, and programs
   that only print text, such as `echo` and `grep`;
 - other commands that name, change into or write the git directory's state:
   `.git/HEAD`, `.git/MERGE_HEAD`, `.git/refs`, `.git/reftable`,
@@ -349,10 +375,12 @@ see. A merge state or any other fact the hook cannot read is a refusal.
 With autonomous feature branches enabled, a new task checkout can use
 `git worktree add --no-track -b docs/topic .worktrees/topic origin/main`.
 The destination must be a single named directory under `.worktrees/` or
-`.claude/worktrees/`. Use a fresh, unprotected branch with `-b`. The
-`--no-track` flag is optional. The base may be omitted, HEAD, main, master,
-or main or master on an allowed remote. Force, reset, removal, move and
-prune still need approval.
+`.claude/worktrees/`. It may be a full path when that folder is in this
+repository (the checkout the command runs in, or its main checkout) and the line
+does not change directory first, written with forward slashes. Use a fresh, unprotected branch with `-b`. The
+words may come in any order; `--no-track` and `-q` are optional. The base may be
+omitted, `HEAD`, `main`, `master`, or `main` or `master` on an allowed remote.
+Force, reset, removal, move and prune still need approval.
 
 Two fixes apply with the setting off as well, because they are plain bugs: a
 global option whose value holds a quote, a space or a backslash escape
@@ -378,6 +406,32 @@ protection on: it is the only control that does not depend on this machine.
 `agentsitter status` warns for each of the two hooks that is not installed in
 the repository: without `pre-commit` no commit is waived, and without
 `pre-push` no push is.
+
+### Review of committed work
+
+A commit that needed no signature is not reviewed by that. The `pre-commit` hook
+notes the parent and the tree of each such commit, for all worktrees of the
+repository, and `agentsitter checkpoint` (also at `Stop`) counts them in until a review
+has covered them. Small commits add up.
+
+- The change set is what differs from this: the files of `HEAD`, with every path those
+  commits touched put back to what it was before the first of them. So a person's own
+  commits and what a merge brought in are left out. When somebody else changed
+  the same file in between, what the unsigned commits did before and after that both count.
+- A commit that a protected branch of an allowed remote holds is settled.
+- The decision id is made of git's own ids for what each changed path was and is.
+  Staging or committing the same work does not change it, so one review does for both.
+  It covers the result, not a step in between that was undone.
+- A verdict closes the commits once nothing is left staged, changed or untracked. Two
+  failed consults let the agent finish, but close nothing: the commits count again with
+  the next ones. A verdict given on one branch says nothing about a branch that does not
+  hold the commit it was given at.
+- Commits of a supervised run are exempt. The run has each of them reviewed.
+
+Limits. The checkpoint looks at the branch that is checked out; work left on another
+branch counts when that branch is checked out again. An amend, a rebase and a cherry-pick
+make new commits that the hook has no note of. They need a signature here, and with it
+the signer takes the place of the review. Only the newest 10000 commits are read.
 
 ## Autonomous continuation mode (opt-in)
 
@@ -514,7 +568,10 @@ Work that is not accepted is kept as a commit under
 branch goes back to the last accepted commit. Files that git ignores are in
 neither. They stay in the worktree until you clean up, or move to
 `artifacts/leftover.<n>` in the run's folder when only the rejected work ignored
-them.
+them. A file that the builder staged, or committed itself, and then deleted from
+the worktree is in a further commit under the same refs, which the task's reason
+names. Such a task is never offered for approval: approving would bring back the
+files of the worktree only.
 
 **Lane 3.** When the builder asks for something that needs your approval, the
 task waits and independent tasks go on. The report prints the exact
@@ -528,6 +585,11 @@ Protected edits, pushes and secret findings cannot be resumed by an approval.
 its task is ready again. After a crash or a power cut, `--resume` does the same.
 A task that was stopped after an approved command had started goes to
 `needs_review` instead, since only you can tell how far the command got.
+A crash while the branch and the worktree are being made can be resumed too, also
+with a branch name of your own (`--branch`). The run knows that branch by the one
+entry it wrote into the branch's reflog, so a branch of that name that somebody
+else made is never taken over. If a lock file of that branch is left, the resume
+names it and stops: delete it when no git is running, then resume.
 A review that was on its way when the run ended is never taken over; the task is
 built and reviewed again. `--retry <task id>` tries a failed task again. It
 cannot go past the retry limit, because the report would not accept such an
@@ -551,7 +613,7 @@ of yours in any of its worktrees looks like tampering and halts the run.
 | `agentsitter classify -- CMD...` | Print the lane of a command and the rules it matched. Changes nothing. |
 | `agentsitter check [--json] -- CMD...` | Say whether a command may run now and what to do if not. Opens an approval request for lane 3. Does not use up an approval. |
 | `agentsitter run -- CMD...` | Run the command with bash only if its lane allows it now. Uses up the approval it relies on, after checking that bash starts, so a broken bash path does not cost an approval. Exits with the command's own code when it runs. One argument after `--` is a shell command line, taken as written (`agentsitter run -- "make build && make test"`). Several arguments are separate words and stay separate, except a bare operator such as `&&`. The same holds for `classify` and `check`. |
-| `agentsitter checkpoint [--json]` | Check the uncommitted change set of the current repository, including untracked files. Lane 2 when it is large or touches sensitive paths. |
+| `agentsitter checkpoint [--json]` | Check the change set of the current repository: what is not committed, untracked files included, and every commit that went through without a signature and that no review has covered. Lane 2 when it is large or touches sensitive paths. |
 | `agentsitter requests [--json] [--cwd DIR]` | List pending approval requests of this project, or of the worktree `--cwd` names. |
 | `agentsitter approve REQUEST_ID [--key PATH] [--cwd DIR]` | Approver only. Show the request and sign it after a `y`. The key defaults to `approver.signing_key`. A request of another worktree is found only when `--cwd` names that worktree. |
 | `agentsitter supervise --manifest PATH [--builder FAMILY] [--branch NAME] [--base REF] [--max-hours H] [--max-consults N] [--worktree-root PATH] [--dry-run] [--yes]` | Approver only. Check everything, show the plan, and run the tasks. See [Supervised runs](#supervised-runs-opt-in). |
@@ -827,6 +889,7 @@ Read this before you rely on it.
 
 ```sh
 python -m unittest discover -s tests -t .
+python tests/run_parallel.py                  # the same tests in several processes, as CI runs them
 ```
 
 The suite needs git, bash and `ssh-keygen`. It uses stub advisor CLIs from
