@@ -7,8 +7,9 @@ every command on it must have a form below, and nothing on it may write to a fil
 another program or be rewritten by the shell. One command that is not known here leaves
 the whole line to the rules, because it could use what the others print.
 
-A line means the same to a POSIX shell and to PowerShell only without the characters on
-which they disagree, so those are refused as well.
+A line means the same to a POSIX shell and to PowerShell only as long as it stays plain.
+So what may stand outside quotes is an allowlist too (`BARE`), and so is the name of a
+command: one plain word, without quotes, a path or an escape.
 """
 
 import re
@@ -21,19 +22,21 @@ NAMES, CONTENT, QUERY, NEUTRAL = "names", "content", "query", "neutral"
 
 # Commands without any option that writes a file or runs a program.
 PLAIN = {
-    **dict.fromkeys(("ls", "dir", "stat", "test", "[", "basename", "dirname", "realpath", "readlink", "which",
+    **dict.fromkeys(("ls", "dir", "stat", "test", "basename", "dirname", "realpath", "readlink", "which",
                      "get-childitem", "gci", "get-item", "test-path", "resolve-path", "split-path", "get-command",
-                     "get-process", "get-ciminstance"), NAMES),
-    # These only see what the command before them prints, unless they are given a file.
-    **dict.fromkeys(("cat", "head", "tail", "wc", "cut", "tr", "du", "grep", "egrep", "fgrep", "diff", "cmp", "sha256sum",
-                     "md5sum", "type", "get-content", "gc", "select-string", "get-filehash"), CONTENT),
-    **dict.fromkeys(("select-object", "sort-object", "measure-object", "format-table", "format-list", "out-string"),
+                     "get-process", "get-ciminstance",
+                     # These only shape what the command before them prints.
+                     "select-object", "sort-object", "measure-object", "format-table", "format-list", "out-string"),
                     NAMES),
+    **dict.fromkeys(("cat", "head", "tail", "wc", "cut", "tr", "du", "grep", "egrep", "fgrep", "diff", "cmp",
+                     "sha256sum", "md5sum", "type", "get-content", "gc", "select-string", "get-filehash"), CONTENT),
     # Their own words keep being judged as text: `echo` is how a line is handed to something else.
     **dict.fromkeys(("echo", "printf", "pwd", "true", "cd"), NEUTRAL),
 }
 # PowerShell hands these the files a listing names, not the text of the listing.
 OPENS_WHAT_IT_IS_PIPED = {"cat", "type", "get-content", "gc", "select-string", "get-filehash", "diff"}
+# `rtk` runs other programs too (`rtk test COMMAND`). These of its words only read.
+RTK_WORDS = {"ls", "grep", "wc", "git"}
 
 FIND_WORDS = {"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-not", "-o", "-a", "-and",
               "-or", "-newer", "-size", "-mtime", "-mmin", "-empty", "-print", "-print0", "-H", "-L", "-P"}
@@ -41,12 +44,14 @@ SORT_OPTION = re.compile(r"-[bdfghinruVk0-9.,]+|--(?:reverse|unique|numeric-sort
 SED_PRINT = re.compile(r"(?:\d+(?:,(?:\d+|\$))?p)(?:;\d+(?:,(?:\d+|\$))?p)*")
 
 # Redirections that only drop output or join the two streams.
-SILENCED = re.compile(r"(?:(?<=\s)|^)(?:2>&1|(?:[12]|&)?>\s?(?:/dev/null|\$null))(?=[\s;|)]|$)")
-# PowerShell reads typographic quotes as quotes; a POSIX shell does not.
-ODD_QUOTES = re.compile("[\u2018-\u201f]")
-# Read-only git subcommands that can also be told to run a program, or to write.
+SILENCED = re.compile(r"(?:(?<=\s)|^)(?:2>&1|(?:[12]|&)?>\s?(?:/dev/null|(?P<null>\$null)))(?=[\s;|]|$)")
+# PowerShell reads typographic quotes as quotes and stops reading quotes at all after `--%`.
+SHELLS_DISAGREE = re.compile("[\u2018-\u201f]|--%|\\\\[\"']")
+BARE = re.compile(r"(?:[A-Za-z0-9_./:=,*?%+~^ \t\n;|&-]|\\(?=[A-Za-z0-9_.]))*")
+COMMAND_WORD = re.compile(r"[A-Za-z][A-Za-z0-9-]*(?:\.exe)?")
+# Read-only git subcommands that ask another program or repository.
 GIT_NOT_PLAIN = {"ls-remote", "help", "hash-object", "fetch"}
-GIT_RUNS_OR_WRITES = re.compile(r"^(?:-O|--(?:out|op|ext|textconv|up|exec))")
+GIT_RUNS_A_FILTER = ("--textconv", "--filters")
 
 
 def _outside_quotes(line):
@@ -71,41 +76,41 @@ def _outside_quotes(line):
 
 def _is_plain_text(line):
     """True when no shell can expand, redirect or split the line in a way its text does not show."""
-    if ODD_QUOTES.search(line) or "\r" in line:
-        return False
-    parts = _outside_quotes(line)
+    parts = None if SHELLS_DISAGREE.search(line) else _outside_quotes(line)
     if parts is None:
         return False
     no_single, bare = parts
-    # A backslash before a quote is an escape to one shell and a plain character to the other.
-    if re.search(r"\\[\"']", line) or re.search(r"[$`]", no_single):
-        return False
-    return not re.search(r"[<>{}#]|\\(?!\w)", bare)
+    return not re.search(r"[$`]", no_single) and bool(BARE.fullmatch(bare))
 
 
 def _words(segment):
+    """The words of a segment, or [] when the command is not named by one plain word."""
     try:
-        return shlex.split(segment, posix=True)
+        words = shlex.split(segment, posix=True)
     except ValueError:
         return []
+    raw = segment.split()
+    if len(words) > 1 and raw[0] in ("rtk", "time"):
+        if raw[0] == "rtk" and raw[1] not in RTK_WORDS:
+            return []
+        words, raw = words[1:], raw[1:]
+    # As it is written, not as one shell reads it: `l\s` and `./ls` are whatever file lies there.
+    return words if raw and COMMAND_WORD.fullmatch(raw[0]) and raw[0] == words[0] else []
 
 
 def _kind(segment, cfg):
     """(kind, command word) of one command, or None when it is not known to only read."""
     segment = gitallow.unwrapped(segment)
     words = _words(segment)
-    if len(words) > 1 and words[0] in ("rtk", "time"):
-        words = words[1:]
     if not words:
         return None
-    # Bare names only: `./ls` is whatever file lies there.
     word, args = words[0].lower(), words[1:]
     if word in PLAIN:
         return PLAIN[word], word
     if word == "git":
         name, rest = gitallow.subcommand(args)
         if (gitallow.violation(segment, cfg) is None and gitallow.reads_only(name, rest)
-                and name not in GIT_NOT_PLAIN and not any(GIT_RUNS_OR_WRITES.match(arg) for arg in rest)):
+                and name not in GIT_NOT_PLAIN and not any(arg.startswith(GIT_RUNS_A_FILTER) for arg in rest)):
             return CONTENT, word
     if word in ("agentsitter", "agentsitter.exe") and args[:1] in (["classify"], ["check"]):
         return QUERY, word  # it prints the lane of its words and runs none of them
@@ -115,7 +120,7 @@ def _kind(segment, cfg):
     if gitallow._option_globs(segment):
         return None  # a file name could become an option of the commands below
     if word == "find" and all(arg in FIND_WORDS or not arg.startswith("-") for arg in args):
-        return NAMES, word
+        return CONTENT, word  # in PowerShell on Windows it is find.exe, which prints matching lines
     if word == "sort" and all(SORT_OPTION.fullmatch(option) for option in options):
         return CONTENT, word
     if word == "sed" and len(args) > 1 and options == ["-n"] == args[:1] and SED_PRINT.fullmatch(args[1]):
@@ -136,4 +141,7 @@ def readers(command, split, cfg):
         if kind is None:
             return {}
         found[segment] = kind
+    if any(match.group("null") for match in SILENCED.finditer(command)) and not all(
+            "-" in word for _, word in found.values()):
+        return {}  # `$null` is nothing only to PowerShell; elsewhere it is a variable
     return found

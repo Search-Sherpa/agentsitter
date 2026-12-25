@@ -233,16 +233,18 @@ The rules match text, so words such as `npm publish` in a search, or the path of
 protected file in a listing, would match as well. They are not asked about a command
 line that can only read. That is decided by an allowlist and for the whole line: every
 command on it must be known to only read (`ls`, `cat`, `grep`, `find` without actions,
-`sed -n '1,20p'`, `Get-Content`, reading git commands, ...), with no redirection to a
-file, no `$` or backtick outside single quotes and no other shell rewriting. One command
+`sed -n '1,20p'`, `Get-Content`, reading git commands, ...) and named by one plain word.
+What may stand outside quotes is an allowlist too, because a POSIX shell and PowerShell
+have to read the line the same way: no redirection to a file (`/dev/null` is fine), no
+`$` or backtick outside single quotes, no brackets, parentheses or braces. One command
 that is not known, and the rules apply to the whole line as before.
 `agentsitter classify -- <command>` and `agentsitter check -- <command>` are questions
 about a command and are treated the same way.
 
 These hold for reading too:
 
-- the config and state folders, where the signing key and the approvals are: the names
-  in them may be listed, their content may not be read;
+- the config and state folders, the allowed-signers file and the signing key: names may
+  be listed (`ls`, `Get-ChildItem`, not `find`), content may not be read;
 - your own `rules.extra`, and paths you added to `protected_paths`;
 - while autonomous feature-branch git is on, git's own state files.
 
@@ -375,7 +377,7 @@ With autonomous feature branches enabled, a new task checkout can use
 The destination must be a single named directory under `.worktrees/` or
 `.claude/worktrees/`. It may be a full path when that folder is in this
 repository (the checkout the command runs in, or its main checkout) and the line
-does not change directory first. Use a fresh, unprotected branch with `-b`. The
+does not change directory first, written with forward slashes. Use a fresh, unprotected branch with `-b`. The
 words may come in any order; `--no-track` and `-q` are optional. The base may be
 omitted, `HEAD`, `main`, `master`, or `main` or `master` on an allowed remote.
 Force, reset, removal, move and prune still need approval.

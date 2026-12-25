@@ -544,6 +544,24 @@ def _segment_targets_state(segment, cwd, state_root_path, env):
     return False
 
 
+def _names_a_key_file(segment, cwd, cfg, state_root_path, env):
+    """True when a segment names the state, the config, the trust anchor or the signing key, however written."""
+    places = [state_root_path, config_mod.config_path(env), config_mod.allowed_signers_path(cfg, env)]
+    if cfg["approver"].get("signing_key"):
+        places.append(Path(cfg["approver"]["signing_key"]).expanduser())
+    try:
+        words = shlex.split(segment, posix=True)
+    except ValueError:
+        return True
+    texts = [text.replace("\\", "/").lower() for text in (segment, " ".join(words))]
+    return (any(KEY_FOLDERS.search(text) for text in texts)
+            or any(spelling in text for place in places for spelling in _path_spellings(place) for text in texts)
+            or any(_segment_targets_state(segment, cwd, place, env) for place in places)
+            # After a change of directory only the name is left. A search for the word itself is no such name.
+            or any(re.search(r"(?:^|[/\\])allowed_signers$", word, re.IGNORECASE)
+                   for word in words[2 if re.search(r"grep|^rg$|^select-string$", words[0], re.IGNORECASE) else 1:]))
+
+
 def _readers(command, cwd, cfg, state_root_path, env):
     """The segments of a line that can only read, for which the text rules are not asked.
 
@@ -554,8 +572,7 @@ def _readers(command, cwd, cfg, state_root_path, env):
     for segment, (kind, _) in found.items():
         if kind == reading.NEUTRAL:
             continue
-        if kind != reading.QUERY and (KEY_FOLDERS.search(segment)
-                                      or _segment_targets_state(segment, cwd, state_root_path, env)):
+        if kind != reading.QUERY and _names_a_key_file(segment, cwd, cfg, state_root_path, env):
             if kind != reading.NAMES or any(word in reading.OPENS_WHAT_IT_IS_PIPED for _, word in found.values()):
                 continue
         exempt[segment] = kind

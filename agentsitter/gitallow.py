@@ -25,7 +25,7 @@ FIRST_WORD = re.compile(r"^\s*(?:&\s*)?(?:(?:then|do|else|elif|if|while|until|!|
 # A shell changes these before git sees any word: variables and command output,
 # brace expansion, PowerShell's backtick escape, and a backslash that escapes a
 # space, a quote or another backslash (PowerShell and POSIX shells disagree on it).
-SHELL_REWRITE = re.compile(r"[$`]|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}|\\[\s\x22'\\]")
+SHELL_REWRITE = re.compile(r"[$`]|--%(?=\s|$)|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}|\\[\s\x22'\\]")
 GLOB = re.compile(r"[*?\[]")
 # Commands that only print their arguments may mention git in passing.
 TEXT_COMMANDS = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "findstr", "cat", "head", "tail",
@@ -43,7 +43,13 @@ READ_ONLY = {
     "verify-tag", "fsck", "check-ref-format", "hash-object",
 }
 # git accepts a long option by any beginning that is not ambiguous, so these match beginnings.
-READ_REFUSED = re.compile(r"^(?:--out|-O|--op|--ext-|--stdin-p)")
+READ_REFUSED = re.compile(r"^(?:-O|--ou(?!rs$|tput-indicator-)|--op|--ext(?:$|[-=])|--stdin-)")
+READ_REFUSED_FOR = {
+    "grep": re.compile(r"^-[A-Za-z]*O"),  # it opens a pager, also at the end of joined short options
+    "ls-remote": re.compile(r"^--(?:up|exe)"),
+    "fsck": re.compile(r"^--lo"),
+    "hash-object": re.compile(r"^-[A-Za-z]*w"),
+}
 # Local work on the files and the index. None of these moves a branch or reaches a remote.
 # Not `apply`: with `--unsafe-paths` (in any abbreviation) a patch can write into .git.
 LOCAL = {"add", "mv", "restore", "format-patch"}
@@ -283,7 +289,7 @@ def _worktree(args, settings, roots):
 
 def _same_folder(path):
     if os.name == "nt":
-        path = re.sub(r"^/([A-Za-z])(?=/|$)", r"\1:", path)  # as Git Bash writes a drive
+        path = re.sub(r"^/([A-Za-z])(?:/|$)", r"\1:/", path)  # as Git Bash writes a drive
     return os.path.normcase(os.path.realpath(path))
 
 
@@ -302,7 +308,7 @@ def subcommand(args):
     while args and args[0] in GLOBAL_OPTIONS:
         args = args[1:]
     if len(args) > 2 and args[0] == "-C":
-        return subcommand(args[2:])
+        args = args[2:]  # one only: a second is left in place and is no subcommand
     return (args[0], args[1:]) if args else ("", [])
 
 
@@ -311,7 +317,7 @@ def reads_only(name, args):
     if name in ("--version", "--help"):
         return not args
     if name in READ_ONLY:
-        return not (name == "hash-object" and args)
+        return name != "help" and not (name == "hash-object" and args)
     if name == "worktree":
         return args[:1] == ["list"]
     if name == "stash":
@@ -326,12 +332,12 @@ def reads_only(name, args):
 
 
 def _subcommand(name, args, cfg, roots):
-    if name == "hash-object" and any(word.startswith("-w") for word in args):
-        return "hash-object -w writes an object"
-    if name in READ_ONLY:
+    if name in READ_ONLY or name == "reflog" or (name == "stash" and args[:1] in (["list"], ["show"])):
+        own = READ_REFUSED_FOR.get(name)
         for word in args:
-            if READ_REFUSED.match(word):
+            if READ_REFUSED.match(word) or (own and own.match(word)):
                 return f"{name} {word.split('=', 1)[0]} can run a program or write a file"
+    if name in READ_ONLY:
         return None
     if name in LOCAL:
         return None

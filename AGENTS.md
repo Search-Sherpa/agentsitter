@@ -99,7 +99,8 @@ git worktree add --no-track -b docs/topic .worktrees/topic origin/main
 ```
 
 The destination is one named directory under `.worktrees/` or
-`.claude/worktrees/`, or its full path in this repository. The words may come in any
+`.claude/worktrees/`, or its full path in this repository
+with forward slashes. The words may come in any
 order. The `--no-track` flag is optional. Omit the base or
 use `HEAD`, `main`, `master`, or main or master on an allowed remote. If
 the installed version is uncertain, use `agentsitter classify` on the exact
@@ -118,8 +119,8 @@ These still need an approval:
   `--no-pager`, `-P` and `--no-optional-locks` are accepted, and not on a commit
   or push;
 - `$`, a backtick or another shell rewrite in a git command;
-- git run through another program, such as `bash -c` or `env` (except
-  `env -u GITHUB_TOKEN -u GH_TOKEN` before reading or `fetch`). Only the wrappers
+- git run through another program, such as `bash -c` or `env` (except `rtk proxy`
+  and `env -u GITHUB_TOKEN -u GH_TOKEN` before reading or `fetch`). Only the wrappers
   `rtk` and `time` are recognized;
 - a push whose commits fail the secret and file-size scan.
 

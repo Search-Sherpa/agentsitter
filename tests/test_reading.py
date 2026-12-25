@@ -17,7 +17,11 @@ READS = [
     "ls -la .git/hooks 2>/dev/null",
     f"ls -la {KEYS}",
     f"ls {KEYS} 2>&1 | grep signers",
-    "find ~/.local/state/agentsitter -name '*.json' | wc -l",
+    "find .git/hooks -name 'pre-*' | wc -l",
+    "Get-ChildItem .git/hooks 2>$null | Format-Table",
+    "rtk grep -n 'npm publish' README.md",
+    r"cat src\.claude/settings.json",
+    "git diff HEAD^ --output-indicator-new=+ -- .claude/settings.json",
     f"Test-Path {KEYS}/config.json",
     "Get-Content .claude/settings.json | Select-Object -First 5",
     "sed -n '1,20p;30p' .codex/config.toml",
@@ -72,9 +76,33 @@ GATED = [
     'grep "a\\" ; npm publish ; echo \\"b" x',
     "grep \"a\u201d ; npm publish ; \u201cb\" x",
     "grep 'npm publish",
+    "grep --% ' | npm publish # '",
+    "[ System.IO.File ]::Copy( 'ls' , '.claude/settings.json' , 1 )",
+    "ls (Remove-Item .claude/settings.json)",
+    "ls @'\n'@; npm publish; echo @'\n'@",
+    "ls *(e:'npm publish':)",
+    r"l\s .claude/settings.json",
+    "l's' .claude/settings.json",
+    '"ls" .claude/settings.json',
+    r"g\it config core.hooksPath x",
+    "g'i't config core.hooksPath x",
+    "g'i't config --file .claude/settings.json a.b c",
+    "rtk test npm publish",
+    "rtk err npm publish",
+    "git grep -iOevil 'npm publish' .claude/settings.json",
+    "git stash show -p --output=.claude/settings.json",
+    "git reflog --output=.claude/settings.json",
+    "cat .claude/settings.json > $null",
     # What the key folders hold is not to be read, by itself or through a listing.
     f"cat {KEYS}/approver_ed25519",
     f"grep -r . {KEYS}",
+    f"find {KEYS} -type f",
+    f'find /V "" {KEYS}/approver_ed25519',
+    f"Get-Content FileSystem::{KEYS}/config.json",
+    f"grep -f{KEYS}/config.json a.txt",
+    "cat ~/.config/agent''sitter/allowed_signers",
+    "cd ~/.config && cat agentsitter/allowed_signers",
+    "grep . /elsewhere/allowed_signers",
     f"du --files0-from={KEYS}/approver_ed25519",
     f"git diff --no-index /dev/null {KEYS}/approver_ed25519",
     f"Get-ChildItem {KEYS} | Get-Content",
@@ -128,7 +156,9 @@ class ReadingTest(unittest.TestCase):
 
     def test_a_state_folder_that_was_moved_is_guarded_the_same_way(self):
         env = {"HOME": str(self.cwd), "AGENTSITTER_STATE_DIR": str(self.cwd / "kept")}
-        for command, lane in (("ls kept", 1), ("cat kept/x.json", 3), ("ls kept | cat", 3), ("touch kept/x", 3)):
+        kept = (self.cwd / "kept").as_posix()
+        for command, lane in (("ls kept", 1), ("cat kept/x.json", 3), ("ls kept | cat", 3), ("touch kept/x", 3),
+                              (f"Get-Content FileSystem::{kept}/x.json", 3), (f"grep -f{kept}/x.json a.txt", 3)):
             self.assertEqual(lanes.classify(command, self.cwd, self.both[0], env=env).lane, lane, command)
 
 
