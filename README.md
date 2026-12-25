@@ -332,7 +332,7 @@ else is lane 3.
 
 | Kind | Allowed forms |
 |---|---|
-| Reading | `status`, `diff`, `log`, `show`, `blame`, `grep`, `rev-parse`, `ls-files`, `cat-file` and other read-only commands, without options that run a program or write a file (`--output`, `-O`, `--ext-diff`) |
+| Reading | `status`, `diff`, `log`, `show`, `blame`, `grep`, `rev-parse`, `ls-files`, `cat-file` and other read-only commands, without options that run a program or write a file (`--output`, `-O`, `--ext-diff`, `--textconv`) |
 | Local files and index | `add`, `rm`, `mv`, `restore`, `format-patch` (not `apply`, which can write into `.git` with `--unsafe-paths`), `stash` (`push`, `list`, `show`, `apply`, `pop`), `clean -n`, and `reset` that only unstages (`git reset`, `git reset HEAD [paths]`, `git reset -- paths`) |
 | Branches | `branch` to list or to create a new branch, `checkout <branch>`, `checkout -b <new>`, `checkout -- <paths>`, `switch <branch>`, `switch -c <new>` |
 | Remotes and config | `fetch` without a refspec that writes a ref (not `pull`, which can fast-forward a protected local branch), `remote`, `remote -v`, `remote show`, `remote get-url`, reading `config`, and setting `user.name` or `user.email` |

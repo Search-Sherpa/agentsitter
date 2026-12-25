@@ -544,6 +544,25 @@ def _segment_targets_state(segment, cwd, state_root_path, env):
     return False
 
 
+# Options after which the first plain word of a grep is still its pattern.
+_PATTERN_FOLLOWS = re.compile(r"-[cHhiLlnoqrRsvwxEFGP]+|--(?:include|exclude|exclude-dir|color)=.*|--(?:count|ignore-case|line-number)")
+
+
+def _trust_anchor_named(words):
+    """True when a word may name the trust anchor. A search for the word itself does not."""
+    if words[:2] == ["git", "grep"]:
+        words = words[1:]
+    args = words[1:]
+    named = [at for at, word in enumerate(args) if "allowed_signers" in word.lower()]
+    options = [word for word in args if word.startswith("-")]
+    pattern = None
+    if re.search(r"grep|^rg$", words[0], re.IGNORECASE) and all(_PATTERN_FOLLOWS.fullmatch(o) for o in options):
+        pattern = next((at for at, word in enumerate(args) if not word.startswith("-")), None)
+    elif words[0].lower() == "select-string":
+        pattern = 1 if args[0].lower() == "-pattern" else 0 if not args[0].startswith("-") else None
+    return any(at != pattern for at in named)
+
+
 def _names_a_key_file(segment, cwd, cfg, state_root_path, env):
     """True when a segment names the state, the config, the trust anchor or the signing key, however written."""
     places = [state_root_path, config_mod.config_path(env), config_mod.allowed_signers_path(cfg, env)]
@@ -557,9 +576,8 @@ def _names_a_key_file(segment, cwd, cfg, state_root_path, env):
     return (any(KEY_FOLDERS.search(text) for text in texts)
             or any(spelling in text for place in places for spelling in _path_spellings(place) for text in texts)
             or any(_segment_targets_state(segment, cwd, place, env) for place in places)
-            # After a change of directory only the name is left. A search for the word itself is no such name.
-            or any(re.search(r"(?:^|[/\\])allowed_signers$", word, re.IGNORECASE)
-                   for word in words[2 if re.search(r"grep|^rg$|^select-string$", words[0], re.IGNORECASE) else 1:]))
+            # After a change of directory only the name is left.
+            or len(words) > 1 and _trust_anchor_named(words))
 
 
 def _readers(command, cwd, cfg, state_root_path, env):

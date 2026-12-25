@@ -43,12 +43,13 @@ READ_ONLY = {
     "verify-tag", "fsck", "check-ref-format", "hash-object",
 }
 # git accepts a long option by any beginning that is not ambiguous, so these match beginnings.
-READ_REFUSED = re.compile(r"^(?:-O|--ou(?!rs$|tput-indicator-)|--op|--ext(?:$|[-=])|--stdin-)")
+READ_REFUSED = re.compile(r"^(?:-O|--ou(?!rs$|tput-indicator-)|--op|--ext(?:$|[-=])|--stdin-|--textc)")
 READ_REFUSED_FOR = {
-    "grep": re.compile(r"^-[A-Za-z]*O"),  # it opens a pager, also at the end of joined short options
-    "ls-remote": re.compile(r"^--(?:up|exe)"),
-    "fsck": re.compile(r"^--lo"),
+    "grep": re.compile(r"^-[^-]*O"),  # it opens a pager, also at the end of joined short options
+    "ls-remote": re.compile(r"^--(?:u|exe)"),
+    "fsck": re.compile(r"^--l"),
     "hash-object": re.compile(r"^-[A-Za-z]*w"),
+    "cat-file": re.compile(r"^--(?:t|fi)"),  # these run a filter that the repository names
 }
 # Local work on the files and the index. None of these moves a branch or reaches a remote.
 # Not `apply`: with `--unsafe-paths` (in any abbreviation) a patch can write into .git.
@@ -323,7 +324,10 @@ def reads_only(name, args):
     if name == "stash":
         return args[:1] in (["list"], ["show"])
     if name == "config":
-        return not any(a.lower() in ("user.name", "user.email") for a in args) or "--get" in args
+        # These two may also be set. Every other key has reading forms only.
+        words = [a for a in args if not a.startswith("-")]
+        return (not any(a.lower() in ("user.name", "user.email") for a in args)
+                or any(a.startswith("--get") for a in args) or words[:1] == ["get"] or len(words) == 1)
     if name in ("remote", "reflog"):
         return True  # their other forms are not allowed at all
     if name in ("branch", "tag"):

@@ -22,7 +22,7 @@ NAMES, CONTENT, QUERY, NEUTRAL = "names", "content", "query", "neutral"
 
 # Commands without any option that writes a file or runs a program.
 PLAIN = {
-    **dict.fromkeys(("ls", "dir", "stat", "test", "basename", "dirname", "realpath", "readlink", "which",
+    **dict.fromkeys(("ls", "dir", "stat", "basename", "dirname", "realpath", "readlink", "which",
                      "get-childitem", "gci", "get-item", "test-path", "resolve-path", "split-path", "get-command",
                      "get-process", "get-ciminstance",
                      # These only shape what the command before them prints.
@@ -51,7 +51,6 @@ BARE = re.compile(r"(?:[A-Za-z0-9_./:=,*?%+~^ \t\n;|&-]|\\(?=[A-Za-z0-9_.]))*")
 COMMAND_WORD = re.compile(r"[A-Za-z][A-Za-z0-9-]*(?:\.exe)?")
 # Read-only git subcommands that ask another program or repository.
 GIT_NOT_PLAIN = {"ls-remote", "help", "hash-object", "fetch"}
-GIT_RUNS_A_FILTER = ("--textconv", "--filters")
 
 
 def _outside_quotes(line):
@@ -110,10 +109,12 @@ def _kind(segment, cfg):
     if word == "git":
         name, rest = gitallow.subcommand(args)
         if (gitallow.violation(segment, cfg) is None and gitallow.reads_only(name, rest)
-                and name not in GIT_NOT_PLAIN and not any(arg.startswith(GIT_RUNS_A_FILTER) for arg in rest)):
+                and name not in GIT_NOT_PLAIN):
             return CONTENT, word
     if word in ("agentsitter", "agentsitter.exe") and args[:1] in (["classify"], ["check"]):
         return QUERY, word  # it prints the lane of its words and runs none of them
+    if word == "test" and len(args) == 2 and re.fullmatch("-[defhrswxL]", args[0]):
+        return NAMES, word  # its other forms do arithmetic, in which a shell runs `$(...)` even from quotes
     if word == "date" and all(arg.startswith("+") for arg in args):
         return NEUTRAL, word
     options = [arg for arg in args if arg.startswith("-")]

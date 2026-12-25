@@ -100,7 +100,7 @@ git worktree add --no-track -b docs/topic .worktrees/topic origin/main
 
 The destination is one named directory under `.worktrees/` or
 `.claude/worktrees/`, or its full path in this repository
-with forward slashes. The words may come in any
+with forward slashes, on a line that does not change directory first. The words may come in any
 order. The `--no-track` flag is optional. Omit the base or
 use `HEAD`, `main`, `master`, or main or master on an allowed remote. If
 the installed version is uncertain, use `agentsitter classify` on the exact

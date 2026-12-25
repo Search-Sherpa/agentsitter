@@ -49,13 +49,17 @@ class GitFormsTest(Fixture):
                        "git -C ../other fetch origin", "git -C ../other worktree list", "git -C ../other branch -avv",
                        "git -C '../my other' diff -w", "git --no-pager -C ../other show HEAD", "rtk proxy git diff",
                        "env -u GITHUB_TOKEN -u GH_TOKEN git fetch origin", "env -u GH_TOKEN git status",
-                       "git config core.autocrlf", "git diff --output-indicator-new=+", "git diff --ours", "git -C ../other config remote.origin.url"), 1)
+                       "git config core.autocrlf", "git diff --output-indicator-new=+", "git diff --ours", "git -C ../other config remote.origin.url",
+                       "git -C ../other config user.name", "git -C ../other config --get user.email"), 1)
         self.lanes_of(("git -C ../other add x", "git -C ../other checkout main", "git -C ../other commit -m x",
                        "git -C ../other branch topic", "git -C ../other config user.name x", "git -C * status", "git -C ../o* status",
                        "git -C . -C ../o* status", "git -C . -C -c status", "git -C ../other help log",
                        "git -C ../other grep -iOevil x", "git -C ../other stash list --output=x",
                        "git -C ../other stash show -p --out=x", "git -C ../other reflog --output=x",
                        "git -C ../other reflog show -p --ext-diff", "git -C ../other fsck --lost-found",
+                       "git -C ../other fsck --l", "git -C ../other ls-remote --u=evil .", "git -C ../other grep -0Oevil x",
+                       "env -u GH_TOKEN git ls-remote --u=evil .", "git -C ../other cat-file --filters HEAD:x",
+                       "git -C ../other cat-file --textconv HEAD:x", "git -C ../other diff-tree -p --textconv HEAD",
                        "git -C ../other ls-remote --upload-pack=evil .", "git status --% x",
                        "env -u GH_TOKEN git ls-remote --exec=evil .", "git hash-object --stdin-",
                        "git -C ../other stash", "git -C ../other worktree add -b a .worktrees/a",
