@@ -853,6 +853,7 @@ Read this before you rely on it.
 
 ```sh
 python -m unittest discover -s tests -t .
+python tests/run_parallel.py                  # the same tests in several processes, as CI runs them
 ```
 
 The suite needs git, bash and `ssh-keygen`. It uses stub advisor CLIs from

@@ -8,18 +8,6 @@ any release may change behaviour.
 
 Development version, not a release. It holds what is on `main` since 0.2.1.
 
-Review and enforcement.
-
-- `agentsitter checkpoint` and the `Stop` hook now also cover commits that went
-  through without a signature, until a consult verdict covers them. Before, the same
-  work needed a review only as long as it was not committed.
-- The decision id of a change set no longer depends on what is staged or committed.
-  A verdict from before this change does not carry over.
-- `python -m agentsitter.__main__`, `python agentsitter/__main__.py`,
-  `python path/to/agentsitter` and `python -magentsitter` are held to the same rules as
-  `agentsitter` for `approve`, `auto on`, `auto off` and
-  `supervise`. Those commands refused agent sessions already; now the rules do too.
-
 Supervised runs (`agentsitter supervise`), started by a person only.
 
 - New `agentsitter supervise --manifest|--resume|--cleanup`: a host-side process
@@ -59,6 +47,18 @@ Documentation.
   from the primary checkout of a linked worktree. It says so on stderr when no
   private list was applied, fails when a named list cannot be read, and reports
   a private term by its number, never by its text.
+
+Review and enforcement.
+
+- `agentsitter checkpoint` and the `Stop` hook now also cover commits that went
+  through without a signature, until a consult verdict covers them. Before, the same
+  work needed a review only as long as it was not committed.
+- The decision id of a change set no longer depends on what is staged or committed.
+  A verdict from before this change does not carry over.
+- `python -m agentsitter.__main__`, `python agentsitter/__main__.py`,
+  `python path/to/agentsitter` and `python -magentsitter` are held to the same rules as
+  `agentsitter` for `approve`, `auto on`, `auto off` and
+  `supervise`. Those commands refused agent sessions already; now the rules do too.
 
 Opt-in bounded autonomous continuation (`agentsitter auto`), off by default.
 

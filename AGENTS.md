@@ -30,6 +30,9 @@ procedure: exit codes, consults, approvals and autonomous continuation.
   python -m unittest discover -s tests -t .
   ```
 
+  `python tests/run_parallel.py` runs the same tests in several processes, and fails if
+  one of them did not run. CI uses it.
+
 - When code and documentation disagree, check the code, then correct the text.
 
 ## The three lanes
