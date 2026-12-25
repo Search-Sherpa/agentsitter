@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agentsitter import codes, engine, procs, runs, supervise
+from agentsitter import codes, enforce, engine, procs, runs, supervise
 
 from . import helpers
 from .supervised import APPROVE, CHANGES, Supervised, nothing, write
@@ -41,6 +41,8 @@ class AcceptTest(Supervised):
         self.assertIn("## 1. Completed & Verified", text)
         self.assertIn("2 completed, 0 waiting for approval, 0 not completed", text)
         self.assertEqual(self.head(), self.task("t2")["commit_sha"])
+        # Both are reviewed here, so no later session is asked to review them.
+        self.assertEqual(enforce.commit_records(self.repo, self.env).records("waived-commits"), [])
         self.assertEqual(self.git("rev-list", "--count", f"{before}..{self.head()}"), "2")
         message = self.git("log", "-1", "--format=%B", self.head())
         self.assertIn(f"Agentsitter-Run: {self.run_id()}\nAgentsitter-Task: t2", message)

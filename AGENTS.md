@@ -30,6 +30,9 @@ procedure: exit codes, consults, approvals and autonomous continuation.
   python -m unittest discover -s tests -t .
   ```
 
+  `python tests/run_parallel.py` runs the same tests in several processes, and fails if
+  one of them did not run. CI uses it.
+
 - When code and documentation disagree, check the code, then correct the text.
 
 ## The three lanes
@@ -62,6 +65,9 @@ The highest lane found in a command wins.
 - Never work around a block by another route: no other tool, script, wrapper or
   subagent to get the same result. Finish what else you can, then report the
   exact command and its request id.
+
+A commit that needed no signature still counts for `agentsitter checkpoint` until a
+consult has covered it. Consult before or after the commit; one verdict does for both.
 
 ## Protected files
 

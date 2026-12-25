@@ -56,7 +56,8 @@ jobs:
         run: |
           echo "::notice title=Clean-room scan::Private banned-terms list is not available in CI; only the public list was applied."
       - name: Run the tests
-        run: python -m unittest discover -s tests -t .
+        # The same tests as `python -m unittest discover -s tests -t .`, in several processes.
+        run: python tests/run_parallel.py
       - name: Install the package and check what was installed
         shell: bash
         run: |
