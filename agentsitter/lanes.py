@@ -39,9 +39,14 @@ NOT_TEMPLATE = r"(?!\.(?:example|sample|template|dist))"
 # Rules match in any case; the exemption holds only for the exact upper-case names.
 STEERING_VAR = r"(?:AGENTSITTER_(?!(?-i:LINT_BANNED(?:_FILE)?)(?!\w))|BABYSITTER_)\w+"
 
-# This program, however it is started: by name, `python -m agentsitter[.__main__]` or the file itself.
-OURS = (r"(?:" + B + r"(?:agentsitter|(?:agent[-_])?babysitter)(?:\.exe|\.__main__)?"
-        r"|(?:agentsitter|agent_babysitter)[/\\]+__main__\.py[\x22']?)\s+")
+# This program, however it is started: by name, `python -m agentsitter[.__main__]`, its folder or its file.
+_NAME = r"(?:agentsitter|(?:agent[-_])?babysitter)"
+OURS = (r"(?:" + B + _NAME + r"(?:\.exe|\.__main__)?[\x22']?"
+        r"|-m" + _NAME + r"(?:\.__main__)?"
+        r"|(?<![\w-])" + _NAME + r"[/\\]+__main__\.py[\x22']?"
+        r"|python[\w.]*[\x22']?\s+(?:-\w+\s+)*(?:\x22[^\x22]*|'[^']*|[^\s\x22']*)[/\\]" + _NAME + r"[/\\]?[\x22']?)\s+")
+# A subcommand is a whole word: `auto.py` beside our file in a listing is not one.
+END = r"(?![\w.-])"
 
 BUILTIN_RULES = [
     # ---- lane 3: git history -------------------------------------------------
@@ -112,12 +117,12 @@ BUILTIN_RULES = [
     # The babysitter / agent-babysitter / BABYSITTER_ forms are the pre-0.2.0 names. An
     # older release can still be installed alongside this one, so they stay guarded.
     {"id": "self-approval", "lane": 3, "category": "self-protection", "terminal_only": True,
-     "pattern": OURS + r"approve\b|" + B + r"ssh-keygen(?:\.exe)?\b.*\s-Y\s+sign\b"},
+     "pattern": OURS + "approve" + END + "|" + B + r"ssh-keygen(?:\.exe)?\b.*\s-Y\s+sign\b"},
     {"id": "governance-auto", "lane": 3, "category": "self-protection", "terminal_only": True,
-     "pattern": OURS + r"auto\b(?!\s+status\b)"},
+     "pattern": OURS + "auto" + END + r"(?!\s+status\b)"},
     # Every form, the dry run included: a run is started, resumed and cleaned up by a person.
     {"id": "governance-supervise", "lane": 3, "category": "self-protection", "terminal_only": True,
-     "pattern": OURS + r"supervise\b"},
+     "pattern": OURS + "supervise" + END},
     # The two LINT_BANNED names only hand a word list to tests/test_clean_room.py. Nothing
     # in this package reads them by default, so STEERING_VAR leaves them out.
     # Unsetting stays gated for every name: only the first name after `unset` is read.

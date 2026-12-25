@@ -382,21 +382,28 @@ the repository: without `pre-commit` no commit is waived, and without
 ### Review of committed work
 
 A commit that needed no signature is not reviewed by that. The `pre-commit` hook
-notes the parent and the tree of each such commit, and `agentsitter checkpoint` (also
-at `Stop`) counts them in until a review has covered them. Small commits add up.
+notes the parent and the tree of each such commit, for all worktrees of the
+repository, and `agentsitter checkpoint` (also at `Stop`) counts them in until a review
+has covered them. Small commits add up.
 
-- The change set starts at the parent of the first such commit in the history of
-  `HEAD`, or where that history last met a protected branch, whichever is newer. So
-  what a merge from `main` brought in is left out, and merged work is settled.
-- Commits that you signed, or that somebody made without these hooks, start nothing.
-- The decision id names the starting commit and the content of every changed path.
-  Committing the same work does not change it, so one review does for both.
-- A verdict closes the commits once nothing is left uncommitted. Two failed consults
-  let the agent finish, but close nothing: the commits count again with the next ones.
-- The builder of a supervised run is exempt. The run has every commit reviewed.
+- The change set is what differs from this: the files of `HEAD`, with every path those
+  commits touched put back to what it was before the first of them. So a person's own
+  commits and what a merge brought in are left out. When somebody else changed
+  the same file in between, what the unsigned commits did before and after that both count.
+- A commit that a protected branch of an allowed remote holds is settled.
+- The decision id is made of git's own ids for what each changed path was and is.
+  Staging or committing the same work does not change it, so one review does for both.
+  It covers the result, not a step in between that was undone.
+- A verdict closes the commits once nothing is left staged, changed or untracked. Two
+  failed consults let the agent finish, but close nothing: the commits count again with
+  the next ones. A verdict given on one branch says nothing about a branch that does not
+  hold the commit it was given at.
+- Commits of a supervised run are exempt. The run has each of them reviewed.
 
-The checkpoint looks at the branch that is checked out. Work left on another branch is
-counted when that branch is checked out again. Only the newest 10000 commits are read.
+Limits. The checkpoint looks at the branch that is checked out; work left on another
+branch counts when that branch is checked out again. An amend, a rebase and a cherry-pick
+make new commits that the hook has no note of. They need a signature here, and with it
+the signer takes the place of the review. Only the newest 10000 commits are read.
 
 ## Autonomous continuation mode (opt-in)
 

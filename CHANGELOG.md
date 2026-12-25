@@ -15,8 +15,9 @@ Review and enforcement.
   work needed a review only as long as it was not committed.
 - The decision id of a change set no longer depends on what is staged or committed.
   A verdict from before this change does not carry over.
-- `python -m agentsitter.__main__` and `python agentsitter/__main__.py` are held to
-  the same rules as `agentsitter` for `approve`, `auto on`, `auto off` and
+- `python -m agentsitter.__main__`, `python agentsitter/__main__.py`,
+  `python path/to/agentsitter` and `python -magentsitter` are held to the same rules as
+  `agentsitter` for `approve`, `auto on`, `auto off` and
   `supervise`. Those commands refused agent sessions already; now the rules do too.
 
 Supervised runs (`agentsitter supervise`), started by a person only.

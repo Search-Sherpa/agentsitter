@@ -92,7 +92,9 @@ class Engine:
         self.state = state_mod.for_project(self.worktree, env)
         self.host_env = dict(env)
         # When the worktree has lost its .git, git must not go on to a repository in a folder above it.
-        self.git_env = dict(env, **gitscan.GIT_ENV, GIT_CEILING_DIRECTORIES=str(self.worktree.parent))
+        # The commit hook leaves the commits of a run out of its notes: each is reviewed here.
+        self.git_env = dict(env, **gitscan.GIT_ENV, GIT_CEILING_DIRECTORIES=str(self.worktree.parent),
+                            AGENTSITTER_SUPERVISE_RUN=run["run_id"])
         # No marker of an agent session may reach a child: the family is the one we declare.
         self.child_env = {key: value for key, value in env.items()
                           if key not in cfg["family_markers"] and key != "ADVISOR_DEPTH"}

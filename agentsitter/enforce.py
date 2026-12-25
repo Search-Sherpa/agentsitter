@@ -10,19 +10,19 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import codes, consult, gate, gitpolicy, gitscan, hooks, lanes
+from . import codes, consult, gate, gitpolicy, gitscan, hooks, lanes, state as state_mod
 
-RUN_PREFIX = re.compile(
-    # agent-babysitter and babysitter are the pre-0.2.0 names.
-    r"""^\s*(?:(?:agentsitter|(?:agent-)?babysitter)(?:\.exe)?|(?:"[^"]*python[^"]*"|'[^']*python[^']*'|\S*python\S*)\s+-m\s+(?:agentsitter|agent_babysitter)(?:\.__main__)?)\s+run\s+--(?:\s+|$)""",
-    re.IGNORECASE,
-)
+# `agentsitter run --`, however this program is started.
+RUN_PREFIX = re.compile(r"^\s*(?:(?:\"[^\"]*python[^\"]*\"|'[^']*python[^']*'|\S*python\S*|py(?:\.exe)?)\s+(?:-(?!m)\S+\s+)*"
+                        r"(?:-m\s*[\"']?)?)?" + lanes.OURS + r"run\s+--(?:\s+|$)", re.IGNORECASE)
 
 
 @dataclass
@@ -34,6 +34,10 @@ class Outcome:
     decision: str = ""
     seat: str = ""
     request_id: str = ""
+    # Of a checkpoint: (path, what it was and is) of all it looked at, and whether a verdict covers that
+    # with nothing left uncommitted.
+    changes: tuple = ()
+    whole: bool = False
 
     def as_dict(self):
         return {"lane": self.lane, "code": self.code, "status": self.status, "message": self.message,
@@ -290,18 +294,18 @@ def _remaining_timeout(deadline, default=60):
     return remaining
 
 
-def _git(root, *args, deadline=None):
+def _git(root, *args, deadline=None, stdin=b"", env=None):
     try:
-        return subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args],
-                              capture_output=True, timeout=_remaining_timeout(deadline))
+        return subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args], input=stdin, capture_output=True,
+                              timeout=_remaining_timeout(deadline), env=dict(os.environ, **env) if env else None)
     except subprocess.TimeoutExpired as exc:
         raise CheckpointError(f"cannot read the change set: git {args[0]} timed out") from exc
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise CheckpointError(f"cannot read the change set: git {args[0]} failed ({exc})") from exc
 
 
-def _git_output(root, *args, deadline=None):
-    done = _git(root, *args, deadline=deadline)
+def _git_output(root, *args, deadline=None, stdin=b"", env=None):
+    done = _git(root, *args, deadline=deadline, stdin=stdin, env=env)
     if done.returncode != 0:
         detail = done.stderr.decode("utf-8", "replace").strip().splitlines()
         raise CheckpointError(f"cannot read the change set: git {args[0]} failed"
@@ -310,93 +314,162 @@ def _git_output(root, *args, deadline=None):
 
 
 HISTORY_LIMIT = 10000
+ZERO_SHA = re.compile(r"^0+$")
 
 
-def record_waived_commit(state, action):
+def commit_records(root, env, git_dir=None, deadline=None):
+    """The state that all worktrees of a repository share: which commits went through unsigned."""
+    common = git_dir or _git_output(root, "rev-parse", "--git-common-dir", deadline=deadline).decode(
+        "utf-8", "surrogateescape").strip()
+    return state_mod.for_project(os.path.join(str(root), common), env)
+
+
+def record_waived_commit(root, env, action, git_dir):
     """Note a commit that the hook lets through unsigned, so that a later checkpoint still sees it.
 
     The commit does not exist yet. Its parent and its tree name it exactly once it does."""
-    state.append("waived-commits", {"parent": action["parent"], "tree": action["tree"]})
+    commit_records(root, env, git_dir).append("waived-commits", {"parent": action["parent"], "tree": action["tree"]})
 
 
-def _unreviewed_commits(root, state, deadline):
-    """{commit: its parent} for the unsigned commits in the history of HEAD that no review has covered."""
-    waived = {("" if r.get("parent") == "none" else r.get("parent"), r.get("tree"))
-              for r in state.records("waived-commits")}
-    if not waived:
-        return {}
-    done = {commit for r in state.records("reviewed-commits") for commit in r.get("commits", [])}
-    history = _git_output(root, "log", "--no-show-signature", f"--max-count={HISTORY_LIMIT}", "--format=%H,%P,%T",
-                          "HEAD", "--", deadline=deadline).decode("ascii", "replace")
-    found = {}
-    for line in history.splitlines():
-        commit, parent, tree = line.split(",")
-        if (parent, tree) in waived and commit not in done:
-            found[commit] = parent
-    return found
+def _names(raw):
+    # As git holds them, so that every one of them can be opened.
+    return [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\0") if part]
 
 
-def _published_bases(root, cfg, deadline):
-    """Where the history of HEAD leaves the protected branches: what lies before was accepted there."""
+def _accepted_refs(root, cfg, deadline):
+    """The protected branches of the allowed remotes. What they hold was accepted there."""
     try:
-        branches = gitpolicy.Branches(gitscan.Git(cwd=root), cfg["git"])
+        branches = gitpolicy.Branches(gitscan.Git(seconds=_remaining_timeout(deadline), cwd=root), cfg["git"])
     except gitscan.ScanError as exc:
         raise CheckpointError(f"cannot read the change set: {exc}") from exc
-    names = _git_output(root, "for-each-ref", "--format=%(refname)", "refs/remotes", "refs/heads",
-                        deadline=deadline).decode("utf-8", "replace").splitlines()
-    remote = [name for name in names for prefix in (f"refs/remotes/{r}/" for r in cfg["git"]["allowed_remotes"])
-              if name.startswith(prefix) and branches.protects(gitpolicy.HEADS + name[len(prefix):])]
-    # A local branch says less than the remote it follows, so it counts only when there is no remote one.
-    local = [name for name in names if name.startswith(gitpolicy.HEADS) and branches.protects(name)]
-    bases = []
-    for name in remote or local:
-        found = _git(root, "merge-base", "HEAD", name, deadline=deadline)
-        if found.returncode == 0:
-            bases.append(found.stdout.decode("ascii", "replace").strip())
-    return bases
+    names = _git_output(root, "for-each-ref", "--format=%(refname)", "refs/remotes",
+                        deadline=deadline).decode("utf-8", "surrogateescape").splitlines()
+    return [name for name in names for prefix in (f"refs/remotes/{r}/" for r in cfg["git"]["allowed_remotes"])
+            if name.startswith(prefix) and branches.protects(gitpolicy.HEADS + name[len(prefix):])]
 
 
-def _review_base(root, head, cfg, env, state, deadline):
-    """(commit to compare against, the unsigned commits after it).
+def _history(root, cfg, deadline, start=None):
+    """[(commit, parents, tree)] of HEAD, newest first, without what an allowed remote has accepted.
+    With `start`, only what is not in its history either."""
+    without = _accepted_refs(root, cfg, deadline) + ([start] if start else [])
+    revisions = "\n".join(["HEAD", *("^" + name for name in without)]) + "\n"
+    listed = _git_output(root, "log", "--no-show-signature", "--topo-order", f"--max-count={HISTORY_LIMIT}",
+                         "--format=%H,%P,%T", "--stdin", deadline=deadline,
+                         stdin=revisions.encode("utf-8", "surrogateescape"))
+    return [tuple(line.split(",")) for line in listed.decode("ascii", "replace").splitlines()]
 
-    With nothing unsigned in the history that is HEAD: only what is not committed yet counts."""
-    if env.get("AGENTSITTER_SUPERVISE_RUN"):
-        return head, []  # the run itself has every commit reviewed
-    commits = _unreviewed_commits(root, state, deadline)
+
+def _read_records(records, name):
+    try:
+        found = records.records(name)
+        if all(isinstance(record, dict) for record in found):
+            return found
+        raise ValueError("an entry is not an object")
+    except (OSError, ValueError) as exc:
+        raise CheckpointError(f"cannot read the record {name}: {exc}") from exc
+
+
+def _waived(records):
+    return {("" if r.get("parent") == "none" else r.get("parent"), r.get("tree"))
+            for r in _read_records(records, "waived-commits")}
+
+
+def _unreviewed_commits(root, cfg, env, records, deadline):
+    """The unsigned commits of this history that nobody has reviewed or accepted, newest first."""
+    waived = set() if env.get("AGENTSITTER_SUPERVISE_RUN") else _waived(records)  # a run reviews its own
+    if not waived:
+        return []
+    history = _history(root, cfg, deadline)
+    here = {commit for commit, _, _ in history}
+    # A review saw the files as they were at one commit. It says nothing about a history without that commit.
+    done = {commit for r in _read_records(records, "reviewed-commits") if r.get("head") in here
+            for commit in r.get("commits", [])}
+    return [commit for commit, parents, tree in history if (parents, tree) in waived and commit not in done]
+
+
+def _tree_with(root, start, entries, deadline):
+    """The id of a tree: that of `start`, or an empty one, with these (path, mode, content id) put in."""
+    folder = tempfile.mkdtemp(prefix="agentsitter-index-")
+    try:
+        index = {"GIT_INDEX_FILE": os.path.join(folder, "index")}
+        _git_output(root, "read-tree", start or "--empty", deadline=deadline, env=index)
+        stdin = "".join(f"{mode} {sha}\t{path}\0" for path, mode, sha in entries)
+        _git_output(root, "update-index", "-z", "--replace", "--index-info", deadline=deadline, env=index,
+                    stdin=stdin.encode("utf-8", "surrogateescape"))
+        return _git_output(root, "write-tree", "--missing-ok", deadline=deadline, env=index).decode("ascii").strip()
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _folders(path):
+    parts = path.split("/")[:-1]
+    return ["/".join(parts[:end]) for end in range(1, len(parts) + 1)]
+
+
+def _before(root, head, commits, deadline):
+    """(base, earlier) for the unsigned commits, newest first.
+
+    The base is the tree of HEAD with every path that they touched put back to what it was before. What
+    differs from it now is theirs or not committed: not a person's commits, and not what a merge brought in.
+    When somebody else changed a path in between, it is put back to the state after that, and what the
+    unsigned commits did to it earlier is in `earlier`: [(path, old mode, old id, new mode, new id)]."""
     if not commits:
-        return head, []
-    parents = sorted(set(commits.values()))
-    shared = _git(root, "merge-base", "--octopus", *parents[:200], deadline=deadline) if all(parents) else None
-    start = shared.stdout.decode("ascii", "replace").strip() if shared and shared.returncode == 0 else ""
-    published = _published_bases(root, cfg, deadline)
-    if published:
-        # Only the newest count. After a merge from the protected branch that is where it was merged from,
-        # and comparing with it leaves out what the merge brought in.
-        newest = _git_output(root, "merge-base", "--independent", *filter(None, [start, *published]),
-                             deadline=deadline).decode("ascii", "replace").split()
-        start = next((base for base in published if base in newest), start)
-    return start or _empty_tree(root, deadline), sorted(commits)
+        return head or _empty_tree(root, deadline), []
+    raw = _names(_git_output(root, "diff-tree", "--stdin", "--root", "-r", "--no-commit-id", "--raw", "--no-abbrev",
+                             "--no-renames", "-z", deadline=deadline, stdin="\n".join(commits).encode("ascii") + b"\n"))
+    spans, earlier = {}, []
+    for info, path in reversed(list(zip(raw[::2], raw[1::2]))):  # the oldest first
+        old_mode, new_mode, old, new = info.lstrip(":").split()[:4]
+        span = spans.get(path)
+        if span and span[2:] == (old_mode, old):
+            spans[path] = span[:2] + (new_mode, new)
+            continue
+        if span:
+            earlier.append((path, *span))
+        spans[path] = old_mode, old, new_mode, new
+    now, files = dict.fromkeys(spans, ("000000", "0" * len(head))), set()
+    for entry in _names(_git_output(root, "ls-tree", "-r", "-z", "--full-tree", head, deadline=deadline)):
+        info, path = entry.split("\t", 1)
+        if path in now:
+            now[path] = info.split()[0], info.split()[2]
+        else:
+            files.add(path)
+    for path, span in spans.items():
+        if span[2:] != now[path]:  # somebody else had the last word
+            earlier.append((path, *span))
+            spans[path] = now[path] * 2
+    # A tree cannot hold a path that was a file and is a folder of another one. Such a path stays as it is now.
+    files.update(path for path, span in spans.items() if span[0] != "000000")
+    folders = {folder for path in files for folder in _folders(path)}
+    for path in files & set(spans):
+        if path in folders or not files.isdisjoint(_folders(path)):
+            earlier.append((path, *spans[path]))
+            spans[path] = now[path] * 2
+    base = _tree_with(root, head, [(path, *span[:2]) for path, span in spans.items()], deadline)
+    return base, sorted(change for change in earlier if change[1:3] != change[3:])
+
+
+def _count_lines(root, *trees, deadline):
+    return sum(int(n) for record in _names(_git_output(root, "diff", "--no-color", "--no-ext-diff", "--no-renames", "-z",
+                                                       "--numstat", *trees, "--", deadline=deadline))
+               for n in record.split("\t", 2)[:2] if n.isdigit())
 
 
 def _empty_tree(root, deadline):
-    try:
-        done = subprocess.run(["git", "-C", str(root), "hash-object", "-t", "tree", "--stdin"], input=b"",
-                              capture_output=True, timeout=_remaining_timeout(deadline))
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise CheckpointError(f"cannot read the change set: git hash-object failed ({exc})") from exc
-    return done.stdout.decode("ascii").strip()
+    return _git_output(root, "hash-object", "-t", "tree", "--stdin", deadline=deadline, stdin=b"").decode("ascii").strip()
 
 
-def _read_entry(root, path):
-    """(mode, content) of a file or link in the work tree; the content of a link is its target."""
+def _untracked(root, path):
+    """(is a link, lines, content of a link, may be run) of an untracked file. CheckpointError for anything else."""
     full = os.path.join(str(root), path)
     shown = path.encode("utf-8", "replace").decode("utf-8")
     try:
         before = os.lstat(full)
         if stat.S_ISLNK(before.st_mode):
-            return "120000", os.readlink(full).encode("utf-8", "surrogateescape")
+            return True, 1, os.readlink(full), False
         if not stat.S_ISREG(before.st_mode):
             raise CheckpointError(f"cannot read the change set: {shown} is not a regular file")
+        executable = os.name != "nt" and bool(before.st_mode & stat.S_IXUSR)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
         if os.name != "nt":
             flags |= getattr(os, "O_NONBLOCK", 0)
@@ -404,67 +477,137 @@ def _read_entry(root, path):
             opened = os.fstat(handle.fileno())
             if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
                 raise CheckpointError(f"cannot read the change set: {shown} changed while reading")
-            executable = os.name != "nt" and before.st_mode & stat.S_IXUSR
-            return "100755" if executable else "100644", handle.read()
-    except (OSError, UnicodeEncodeError) as exc:
+            lines, last = 0, b""
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                lines, last = lines + chunk.count(b"\n"), chunk[-1:]
+            return False, lines + (last not in (b"", b"\n")), "", executable
+    except (OSError, UnicodeError) as exc:
         raise CheckpointError(f"cannot read the change set: {shown}: {exc}") from exc
+
+
+def _blob_ids(root, paths, deadline):
+    """{path: the id git would give its content}, with the conversions `git add` would make."""
+    plain = [path for path in paths if "\n" not in path and not path.startswith('"')]
+    ids = {}
+    if plain:
+        stdin = "".join(path + "\n" for path in plain).encode("utf-8", "surrogateescape")
+        found = _git_output(root, "hash-object", "--stdin-paths", deadline=deadline, stdin=stdin).decode("ascii").split()
+        if len(found) != len(plain):
+            raise CheckpointError("cannot read the change set: git hash-object did not answer for every file")
+        ids = dict(zip(plain, found))
+    for path in set(paths) - set(plain):
+        ids[path] = _git_output(root, "hash-object", "--", path, deadline=deadline).decode("ascii").strip()
+    return ids
+
+
+def _submodule(root, path, deadline):
+    """What a submodule holds now: the commit it is at, and whether it has changes of its own."""
+    folder = os.path.join(str(root), path)
+    head = _git(folder, "rev-parse", "--verify", "-q", "HEAD", deadline=deadline)
+    changed = _git(folder, "status", "--porcelain", deadline=deadline)
+    return head.stdout.decode("ascii", "replace").strip() + ("+" if changed.returncode or changed.stdout else "")
+
+
+def _is_own_worktree(root, path, deadline):
+    """True for a linked worktree of this repository that lies in this one. It has a checkpoint of its own."""
+    commons = []
+    for folder in (str(root), os.path.join(str(root), path)):
+        found = _git(folder, "rev-parse", "--git-common-dir", deadline=deadline)
+        commons.append(os.path.normcase(os.path.realpath(os.path.join(
+            folder, found.stdout.decode("utf-8", "surrogateescape").strip()))) if found.returncode == 0 else folder)
+    return commons[0] == commons[1]
+
+
+def checkpoint_since(cwd, cfg, env, state, start, deadline=None, cumulative_first=False):
+    """`checkpoint`, and one of everything since `start`, which sees what the first leaves out: signed
+    commits, merges, and what undid or replaced unsigned work from before `start`.
+
+    A verdict on the first does for both when it saw the same change of every path. With
+    `cumulative_first` the second one is asked for first: the first comes back at any later stop."""
+    ordinary = checkpoint(cwd, cfg, env, state, deadline=deadline)
+    if ordinary.code != codes.OK and not cumulative_first:
+        return ordinary
+    root = lanes.project_root(cwd, timeout=_remaining_timeout(deadline))
+    records = commit_records(root, env, deadline=deadline)
+    since = [commit for commit, _, _ in _history(root, cfg, deadline, start)]
+    done = {r.get("head") for r in _read_records(records, "covered-since") if r.get("start") == start}
+    base = next((commit for commit in since if commit in done), start)
+    outcome = checkpoint(cwd, cfg, env, state, base=base, deadline=deadline)
+    if ordinary.status == "consulted" and set(outcome.changes) <= set(ordinary.changes):
+        outcome = ordinary
+    if outcome.whole and since and since[0] not in done:
+        records.append("covered-since", {"start": start, "head": since[0]})
+    return ordinary if outcome.code == codes.OK != ordinary.code else outcome
 
 
 def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     """Lane 2 when the finished change set is big or touches sensitive paths.
 
-    The change set is what is not committed yet, and every commit that was let through
-    unsigned and that no review has covered."""
+    The change set is what is not committed yet, and what the commits changed that were let
+    through unsigned and that no review has covered."""
     found = _git(cwd, "rev-parse", "--show-toplevel", deadline=deadline)
     if found.returncode != 0 or not found.stdout.strip():
         return Outcome(codes.OK, 1, "routine", "Not a git repository: no change set to check.")
     root = Path(found.stdout.decode("utf-8").strip())
     if base is not None and (not isinstance(base, str) or not CHECKPOINT_BASE_RE.fullmatch(base)):
         raise CheckpointError("cannot read the change set: invalid checkpoint base")
-    commits = []
     named = _git(root, "rev-parse", "--verify", "-q", "HEAD", deadline=deadline)
     head = named.stdout.decode("ascii", "replace").strip() if named.returncode == 0 else ""
-    if base is None:
-        base, commits = _review_base(root, head, cfg, env, state, deadline) if head else (_empty_tree(root, deadline), [])
-    elif base == "HEAD":
-        base = head
+    records = commit_records(root, env, deadline=deadline)
+    commits = _unreviewed_commits(root, cfg, env, records, deadline) if head and base is None else []
+    earlier = []
+    if base in (None, "HEAD"):
+        base, earlier = _before(root, head, commits, deadline)
     if not base:
         raise CheckpointError("cannot read the change set: git could not name a base to compare against")
 
-    def names(raw):
-        # The names as git holds them, so that every one of them can be opened.
-        return [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\0") if part]
+    diff = ("diff", "--no-color", "--no-ext-diff", "--no-renames", "-z")
+    raw = _names(_git_output(root, *diff, "--raw", "--no-abbrev", base, "--", deadline=deadline))
+    changed = dict(zip(raw[1::2], (info.lstrip(":").split() for info in raw[::2])))
+    lines = _count_lines(root, base, deadline=deadline)
+    if earlier:
+        # Side by side in two trees, so that git counts them all at once.
+        lines += _count_lines(root, *(_tree_with(root, None, [(str(at), *change[side:side + 2]) for at, change in
+                                                             enumerate(earlier) if change[side] != "000000"], deadline)
+                                      for side in (1, 3)), deadline=deadline)
+    untracked = _names(_git_output(root, "ls-files", "--others", "--exclude-standard", "-z", deadline=deadline))
+    # Git names a repository inside this one by its folder, with a slash at the end.
+    untracked = [path for path in untracked if not (path.endswith("/") and _is_own_worktree(root, path, deadline))]
+    modes = _git(root, "config", "--type=bool", "--get", "core.filemode", deadline=deadline).stdout.strip() != b"false"
 
-    diff_args = ("diff", "--no-color", "--no-ext-diff", "--no-renames")
-    raw = names(_git_output(root, *diff_args, "--raw", "--no-abbrev", "-z", base, "--", deadline=deadline))
-    numstat = _git_output(root, *diff_args, "--numstat", "-z", base, "--", deadline=deadline)
-    untracked = names(_git_output(root, "ls-files", "--others", "--exclude-standard", "-z", deadline=deadline))
-
-    # The digest names the base and what each changed path holds now. Committing the same work
-    # changes neither, so a review done before the commit still counts after it.
-    files, lines, held = [], 0, {}
-    for record in names(numstat):
-        parts = record.split("\t", 2)
-        lines += sum(int(n) for n in parts[:2] if n.isdigit())
-    for info, path in zip(raw[::2], raw[1::2]):
-        mode, files = info.split()[1], files + [path]
-        if mode == "160000":  # a submodule: git's own words for the commit it is at
-            held[path] = mode, _git_output(root, *diff_args, base, "--", path, deadline=deadline)
-        elif mode == "000000" and not (info.endswith("U") and os.path.lexists(os.path.join(str(root), path))):
-            held[path] = mode, b""
-        else:
-            _remaining_timeout(deadline)
-            held[path] = mode, _read_entry(root, path)[1]
+    # The digest names, for each path, what it was and what it holds now, by git's own modes and content
+    # ids. Staging or committing the same work changes neither, so a review done before the commit still
+    # counts after it.
+    held, unhashed, nothing = {}, [], _empty_tree(root, deadline)  # as long as any id here
+    for path, (old_mode, mode, old_sha, sha, status) in changed.items():
+        full = os.path.join(str(root), path)
+        held[path] = f"{old_mode} {old_sha} {mode} "
+        if mode == "160000":
+            held[path] += _submodule(root, path, deadline) if ZERO_SHA.match(sha) else sha
+        elif status == "U":
+            held[path] += "conflict "
+            unhashed += [path] if os.path.isfile(full) and not os.path.islink(full) else []
+        elif mode == "120000" and os.path.islink(full):
+            held[path] += "link " + os.readlink(full)
+        elif mode != "000000":
+            held[path] += "" if ZERO_SHA.match(sha) else sha
+            unhashed += [path] if ZERO_SHA.match(sha) else []
     for path in untracked:
         _remaining_timeout(deadline)
-        files.append(path)
-        held[path] = mode, content = _read_entry(root, path)
-        if mode != "120000":
-            lines += content.count(b"\n") + (1 if content and not content.endswith(b"\n") else 0)
-    digest = hashlib.sha256(base.encode("ascii"))
-    for path, (mode, content) in sorted(held.items()):
-        digest.update(f"\0{path}\0{mode}\0{hashlib.sha256(content).hexdigest()}".encode("utf-8", "surrogateescape"))
-    files = [path.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for path in dict.fromkeys(files)]
+        link, count, target, executable = _untracked(root, path)
+        lines += count
+        mode = "120000" if link else "100755" if executable and modes else "100644"
+        held[path] = (held[path] + "untracked" if path in held else "000000 " + "0" * len(nothing)) + f" {mode} "
+        held[path] += "link " + target if link else ""
+        unhashed += [] if link else [path]
+    for path, blob in _blob_ids(root, unhashed, deadline).items():
+        held[path] += blob
+    for path, *change in reversed(earlier):
+        held[path] = " ".join(change) + " then " + held.get(path, "")
+    digest = hashlib.sha256()
+    for path, content in sorted(held.items()):
+        digest.update(f"\0{path}\0{content}".encode("utf-8", "surrogateescape"))
+    files = [path.encode("utf-8", "surrogateescape").decode("utf-8", "replace") for path in sorted(held)]
 
     limits = cfg["changeset"]
     sensitive = sorted({f for f in files for pattern in limits["sensitive_paths"] if re.search(pattern, f)})
@@ -476,12 +619,16 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     if sensitive:
         reasons.append("sensitive paths: " + ", ".join(sensitive))
     if not reasons:
-        return Outcome(codes.OK, 1, "routine", f"Change set is routine ({len(files)} files, {lines} lines).")
-    since = f", with {len(commits)} unsigned commit(s) since {base[:12]}," if commits else ""
+        return Outcome(codes.OK, 1, "routine", f"Change set is routine ({len(files)} files, {lines} lines).",
+                       changes=tuple(held.items()))
+    since = f", with {len(commits)} unsigned commit(s) from {commits[-1][:12]} on," if commits else ""
     what = f"This change set{since} (" + "; ".join(reasons) + ")"
     outcome = consult_outcome(state, cfg, "changeset:" + digest.hexdigest(), "code", 2, what)
-    if commits and outcome.status == "consulted" and not untracked and _git(
-            root, "diff", "--quiet", "--no-ext-diff", "HEAD", "--", deadline=deadline).returncode == 0:
+    outcome.changes = tuple(held.items())
+    outcome.whole = outcome.status == "consulted" and not untracked and all(
+        _git(root, "diff", "--quiet", "--no-ext-diff", *where, "HEAD", "--", deadline=deadline).returncode == 0
+        for where in ((), ("--cached",)))
+    if commits and outcome.whole:
         # All of it is in these commits, and a verdict on it is on record. Failed consults do not count here.
-        state.append("reviewed-commits", {"commits": commits})
+        records.append("reviewed-commits", {"head": head, "commits": commits})
     return outcome
