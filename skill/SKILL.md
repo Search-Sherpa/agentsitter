@@ -139,7 +139,9 @@ When you meet one, pick a stable decision id and a seat (`architecture`,
 
 ## Before you report work as done
 
-Run `agentsitter checkpoint`. If it returns 10, consult on the change set as
+Run `agentsitter checkpoint`. It covers uncommitted work and the commits that went
+through without a signature; the message names the commit they start after, so that
+the brief can say what to read. If it returns 10, consult on the change set as
 above before you report.
 
 ## Logging

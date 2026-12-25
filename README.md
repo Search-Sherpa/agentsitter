@@ -379,6 +379,25 @@ protection on: it is the only control that does not depend on this machine.
 the repository: without `pre-commit` no commit is waived, and without
 `pre-push` no push is.
 
+### Review of committed work
+
+A commit that needed no signature is not reviewed by that. The `pre-commit` hook
+notes the parent and the tree of each such commit, and `agentsitter checkpoint` (also
+at `Stop`) counts them in until a review has covered them. Small commits add up.
+
+- The change set starts at the parent of the first such commit in the history of
+  `HEAD`, or where that history last met a protected branch, whichever is newer. So
+  what a merge from `main` brought in is left out, and merged work is settled.
+- Commits that you signed, or that somebody made without these hooks, start nothing.
+- The decision id names the starting commit and the content of every changed path.
+  Committing the same work does not change it, so one review does for both.
+- A verdict closes the commits once nothing is left uncommitted. Two failed consults
+  let the agent finish, but close nothing: the commits count again with the next ones.
+- The builder of a supervised run is exempt. The run has every commit reviewed.
+
+The checkpoint looks at the branch that is checked out. Work left on another branch is
+counted when that branch is checked out again. Only the newest 10000 commits are read.
+
 ## Autonomous continuation mode (opt-in)
 
 By default the `Stop` hook only checks the working tree once per stop. If you
@@ -551,7 +570,7 @@ of yours in any of its worktrees looks like tampering and halts the run.
 | `agentsitter classify -- CMD...` | Print the lane of a command and the rules it matched. Changes nothing. |
 | `agentsitter check [--json] -- CMD...` | Say whether a command may run now and what to do if not. Opens an approval request for lane 3. Does not use up an approval. |
 | `agentsitter run -- CMD...` | Run the command with bash only if its lane allows it now. Uses up the approval it relies on, after checking that bash starts, so a broken bash path does not cost an approval. Exits with the command's own code when it runs. One argument after `--` is a shell command line, taken as written (`agentsitter run -- "make build && make test"`). Several arguments are separate words and stay separate, except a bare operator such as `&&`. The same holds for `classify` and `check`. |
-| `agentsitter checkpoint [--json]` | Check the uncommitted change set of the current repository, including untracked files. Lane 2 when it is large or touches sensitive paths. |
+| `agentsitter checkpoint [--json]` | Check the change set of the current repository: what is not committed, untracked files included, and every commit that went through without a signature and that no review has covered. Lane 2 when it is large or touches sensitive paths. |
 | `agentsitter requests [--json] [--cwd DIR]` | List pending approval requests of this project, or of the worktree `--cwd` names. |
 | `agentsitter approve REQUEST_ID [--key PATH] [--cwd DIR]` | Approver only. Show the request and sign it after a `y`. The key defaults to `approver.signing_key`. A request of another worktree is found only when `--cwd` names that worktree. |
 | `agentsitter supervise --manifest PATH [--builder FAMILY] [--branch NAME] [--base REF] [--max-hours H] [--max-consults N] [--worktree-root PATH] [--dry-run] [--yes]` | Approver only. Check everything, show the plan, and run the tasks. See [Supervised runs](#supervised-runs-opt-in). |

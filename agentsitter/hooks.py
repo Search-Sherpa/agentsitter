@@ -222,6 +222,8 @@ def git_hook(name, argv, stdin_text, cfg, env):
         allowed, reason = gitpolicy.decide(name, argv, stdin_text, cfg)
         enforce.record_autonomy(st, name, allowed, reason)
         if allowed:
+            if name == "pre-commit" and not env.get("AGENTSITTER_SUPERVISE_RUN"):
+                enforce.record_waived_commit(st, action)
             print(f"agentsitter: {what} allowed without a signed approval: {reason}.", file=sys.stderr)
             return codes.OK
         print(f"agentsitter: the feature-branch waiver does not apply to {what}: {reason}.", file=sys.stderr)

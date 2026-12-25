@@ -63,6 +63,9 @@ The highest lane found in a command wins.
   subagent to get the same result. Finish what else you can, then report the
   exact command and its request id.
 
+A commit that needed no signature still counts for `agentsitter checkpoint` until a
+consult has covered it. Consult before or after the commit; one verdict does for both.
+
 ## Protected files
 
 Editing these is lane 3:
