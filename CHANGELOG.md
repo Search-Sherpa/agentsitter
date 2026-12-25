@@ -16,6 +16,11 @@ Supervised runs (`agentsitter supervise`), started by a person only.
   another model family. Work that is not accepted is parked, never dropped. The
   command is refused in agent sessions and without a terminal (exit 22), and the
   new rule `governance-supervise` makes it terminal-only in shell commands.
+- A file that a builder staged, or committed itself, and then deleted from the
+  worktree is parked as well when its task is not accepted, also after a crash.
+  A lane 3 block of such a task goes to `needs_review` and not to an approval.
+- A run with a branch name of its own (`--branch`) can be resumed after a crash
+  between making the branch and making the worktree.
 - New `agentsitter report [RUN_ID]`, lane 1, shows the handoff report of a run.
 - `agentsitter approve` and `agentsitter requests` take `--cwd DIR` to act on the
   requests of another worktree. Nothing is searched for.
