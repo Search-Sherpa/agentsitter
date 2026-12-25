@@ -227,3 +227,45 @@ advisors at once, and any change to the installed copy or its live config.
 | Default for `window_hours` | `null` in the package, so that nobody's limits change by an update. `5` in the documentation as the suggested value |
 | Default review limit | 1500 seconds for every family. It is what file reviews have needed |
 | Cooldown after a login or quota failure | 900 seconds |
+
+## Roadmap
+
+State on 2026-12-25. Implementation of P1 is on hold until P0 is merged and the owner
+releases it.
+
+| Step | What | Waits for |
+|---|---|---|
+| 0 | P0 on `main`: pull requests 19, 17 and 18 | Final validation and the owner's merge |
+| 1 | A second look at this design. It was changed after its one outside review and has not been reviewed since | - |
+| 2 | The three decisions above | The owner |
+| 3 | Choice and availability | 0, 1, 2 |
+| 4 | Fallback and time limits | 3 |
+| 5 | Rolling budget | 0, 2. Can go beside 3 or 4 |
+
+Each of the steps 3 to 5 is done when its acceptance criteria are tests that fail without
+the change, CI passes on all ten jobs, and a reviewer of another family has approved it.
+
+| Pull request | Acceptance criteria |
+|---|---|
+| Choice and availability | 1 to 7, 20 |
+| Fallback and time limits | 8 to 12, 15 (its refusal of a second attempt), 17 to 19 |
+| Rolling budget | 13, 14, 16 |
+
+Criterion 21 holds for each.
+
+After P1, each needing its own approval:
+
+- a first supervised run, dry and then with one task, started by a person;
+- `setup`, `upgrade`, `doctor` and `smoke` commands, so that installing and checking need no
+  list of manual steps;
+- an agent hook that a supervised run brings along for its builder, instead of relying on
+  the user's settings;
+- choosing the builder CLI of a task;
+- letting the separate skill call `agentsitter consult`.
+
+Small things left open by P0:
+
+- `README.md` says in the section on the default `Stop` hook that only uncommitted work is
+  checked. Unsigned commits are checked as well now.
+- A config path with quotes inside a folder name (`agent''sitter/config.json`) is not
+  recognized as protected. It was so before P0.
