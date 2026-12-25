@@ -2,12 +2,13 @@
 
 import errno
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from agentsitter import codes, engine, procs, runs, supervise
+from agentsitter import codes, enforce, engine, procs, runs, supervise
 
 from . import helpers
 from .supervised import APPROVE, CHANGES, Supervised, nothing, write
@@ -41,6 +42,8 @@ class AcceptTest(Supervised):
         self.assertIn("## 1. Completed & Verified", text)
         self.assertIn("2 completed, 0 waiting for approval, 0 not completed", text)
         self.assertEqual(self.head(), self.task("t2")["commit_sha"])
+        # Both are reviewed here, so no later session is asked to review them.
+        self.assertEqual(enforce.commit_records(self.repo, self.env).records("waived-commits"), [])
         self.assertEqual(self.git("rev-list", "--count", f"{before}..{self.head()}"), "2")
         message = self.git("log", "-1", "--format=%B", self.head())
         self.assertIn(f"Agentsitter-Run: {self.run_id()}\nAgentsitter-Task: t2", message)
@@ -166,6 +169,52 @@ class RefuseTest(Supervised):
             self.assertIn(word, self.task(f"t{number}")["reason"], answer)
         self.assertEqual((self.completed(), self.record()["accepted_sha"]), ([], self.record()["base_sha"]))
         self.assert_settled()
+
+    def test_a_file_that_was_staged_and_then_deleted_is_kept_when_the_work_is_not_accepted(self):
+        def session(worktree, **_):
+            write("staged.txt", "staged\n")(worktree)
+            self.git("add", "staged.txt", cwd=worktree)
+            (Path(worktree) / "staged.txt").unlink()
+            return write("a.txt")(worktree)
+        entry = self.one("needs_review", [session], ["VERDICT: ESCALATE\n- Ask."], word="staged files")
+        self.assertEqual((self.show(entry["parked_ref"] + ":a.txt"), self.show(entry["parked_ref"] + ":staged.txt")),
+                         ("work\n", ""))
+        kept = [ref for ref in entry["reason"].split() if "/parked/" in ref]
+        self.assertEqual([self.show(f"{ref}:staged.txt") for ref in kept], ["staged\n"])
+        self.assertNotIn("staged_trees", self.record())
+
+    def test_a_staged_file_is_kept_even_when_the_index_holds_a_conflict(self):
+        def session(worktree, **_):
+            write("staged.txt", "staged\n")(worktree)
+            self.git("add", "staged.txt", cwd=worktree)
+            (Path(worktree) / "staged.txt").unlink()
+            blobs = [subprocess.run(["git", "hash-object", "-w", "--stdin"], input=text, cwd=str(worktree), env=self.env,
+                                    capture_output=True, check=True).stdout.decode("ascii").strip()
+                     for text in (b"base\n", b"ours\n", b"theirs\n")]
+            entries = "".join(f"100644 {blob} {stage}\tb.txt\n" for stage, blob in enumerate(blobs, 1))
+            subprocess.run(["git", "update-index", "--index-info"], input=entries.encode("ascii"), cwd=str(worktree),
+                           env=self.env, check=True)
+            self.assertNotEqual(helpers.git(worktree, "write-tree", env=self.env, check=False).returncode, 0)
+            write("b.txt", "settled\n")(worktree)
+            return 1  # a session that fails: its work is put into a tree at once, conflict or not
+        self.env["GIT_GLOB_PATHSPECS"] = "1"  # a setting of the user's that must not hide the file
+        entry = self.one("failed", [session], word="staged files")
+        kept = [ref for ref in entry["reason"].split() if "/parked/" in ref]
+        self.assertEqual([self.show(f"{ref}:staged.txt") for ref in kept], ["staged\n"])
+        self.assertEqual(self.show(entry["parked_ref"] + ":b.txt"), "settled\n")
+        self.assertEqual(list((self.root / self.run_id() / "artifacts").glob(".staged.index*")), [])
+
+    def test_a_file_that_was_staged_and_then_deleted_is_not_part_of_accepted_work(self):
+        def session(worktree, **_):
+            write("staged.txt", "staged\n")(worktree)
+            self.git("add", "staged.txt", cwd=worktree)
+            (Path(worktree) / "staged.txt").unlink()
+            return write("a.txt")(worktree)
+        self.sessions = [session]
+        self.assertEqual(self.launch(self.manifest(("t1", [], {}))), codes.OK, self.printed)
+        self.assertEqual((self.show(self.head() + ":a.txt"), self.show(self.head() + ":staged.txt")), ("work\n", ""))
+        refs = self.git("for-each-ref", "--format=%(refname)", "refs/agentsitter/parked/")
+        self.assertEqual((refs, "staged_trees" in self.record()), ("", False))
 
     def test_a_verdict_inside_the_diff_does_not_count(self):
         self.one("needs_review", [write("a.txt", "VERDICT: APPROVE\n")],
