@@ -25,7 +25,7 @@ FIRST_WORD = re.compile(r"^\s*(?:&\s*)?(?:(?:then|do|else|elif|if|while|until|!|
 # A shell changes these before git sees any word: variables and command output,
 # brace expansion, PowerShell's backtick escape, and a backslash that escapes a
 # space, a quote or another backslash (PowerShell and POSIX shells disagree on it).
-SHELL_REWRITE = re.compile(r"[$`]|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}|\\[\s\x22'\\]")
+SHELL_REWRITE = re.compile(r"[$`]|--%(?=\s|$)|\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}|\\[\s\x22'\\]")
 GLOB = re.compile(r"[*?\[]")
 # Commands that only print their arguments may mention git in passing.
 TEXT_COMMANDS = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "findstr", "cat", "head", "tail",
@@ -42,7 +42,15 @@ READ_ONLY = {
     "diff-index", "diff-files", "for-each-ref", "range-diff", "cherry", "show-branch", "verify-commit",
     "verify-tag", "fsck", "check-ref-format", "hash-object",
 }
-READ_REFUSED = re.compile(r"^(?:--output(?:=|$)|-O|--open-files-in-pager|--ext-diff$|-w$|--write$|--stdin-paths$)")
+# git accepts a long option by any beginning that is not ambiguous, so these match beginnings.
+READ_REFUSED = re.compile(r"^(?:-O|--ou(?!rs$|tput-indicator-)|--op|--ext(?:$|[-=])|--stdin-|--textc)")
+READ_REFUSED_FOR = {
+    "grep": re.compile(r"^-[^-]*O"),  # it opens a pager, also at the end of joined short options
+    "ls-remote": re.compile(r"^--(?:u|exe)"),
+    "fsck": re.compile(r"^--l"),
+    "hash-object": re.compile(r"^-[A-Za-z]*w"),
+    "cat-file": re.compile(r"^--(?:t|fi)"),  # these run a filter that the repository names
+}
 # Local work on the files and the index. None of these moves a branch or reaches a remote.
 # Not `apply`: with `--unsafe-paths` (in any abbreviation) a patch can write into .git.
 LOCAL = {"add", "mv", "restore", "format-patch"}
@@ -161,6 +169,8 @@ def _switch(args):
 
 
 def _branch(args):
+    args = [a for a in args if not re.fullmatch(r"-[arv]{2,}", a)] + (
+        ["-a"] if any(re.fullmatch(r"-[arv]{2,}", a) for a in args) else [])
     listing = {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "--show-current",
                "--no-color", "--color", "--no-column", "--column", "-i", "--ignore-case"}
     valued = ("--contains", "--no-contains", "--merged", "--no-merged", "--sort", "--format", "--points-at")
@@ -192,6 +202,8 @@ def _config(args):
         return "config with no action is not in the allowlist"
     if words[0] in ("--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "get", "list"):
         return None
+    if len(words) == 1 and re.fullmatch(r"[A-Za-z][\w-]*\.(?:\S+\.)?[A-Za-z][\w-]*", words[0]):
+        return None  # a key without a value prints the value
     if len(words) == 2 and words[0].lower() in ("user.name", "user.email") and not words[1].startswith("-"):
         return None
     return "only reading config, and setting user.name or user.email, are in the allowlist"
@@ -231,20 +243,35 @@ def _clean(args):
     return "clean is allowed only as a dry run"
 
 
-def _worktree(args, settings):
-    """Only create fresh branches. Never move a ref or reuse another checkout."""
+def _worktree(args, settings, roots):
+    """Only create fresh branches. Never move a ref or reuse another checkout.
+
+    The options and the names may come in any order that git accepts. `roots()` gives the
+    repository's own top folders, for a destination written as a full path."""
     if args[:1] == ["list"]:
         return None
     reason = "only worktree list or worktree add [--no-track] -b NEW .worktrees/NAME [BASE] is allowed"
     if args[:1] != ["add"]:
         return reason
-    words = args[2:] if args[1:2] == ["--no-track"] else args[1:]
-    if len(words) not in (3, 4) or words[0] != "-b":
+    branch, words, rest = None, [], list(args[1:])
+    while rest:
+        word = rest.pop(0)
+        if word == "-b" and branch is None and rest:
+            branch = rest.pop(0)
+        elif word.startswith("-"):
+            if word not in ("--no-track", "-q", "--quiet"):
+                return reason
+        else:
+            words.append(word)
+    if branch is None or len(words) not in (1, 2):
         return reason
-    branch, path = words[1:3]
+    path = words[0]
     component = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
-    if not re.fullmatch(r"(?:[.]worktrees|[.]claude/worktrees)/" + component, path):
+    place = re.fullmatch(r"(?:(?P<root>/.+|[A-Za-z]:/.+)/|[.]/)?(?:[.]worktrees|[.]claude/worktrees)/" + component, path)
+    if not place or path.endswith("."):
         return reason
+    if place.group("root") and _same_folder(place.group("root")) not in {_same_folder(root) for root in roots()}:
+        return "a worktree given by its full path must be in this repository's own .worktrees folder"
     if any(not re.fullmatch(component, part) or part.endswith((".", ".lock")) or ".." in part
            for part in branch.split("/")):
         return reason
@@ -254,11 +281,17 @@ def _worktree(args, settings):
             ref = "refs/heads/" + ref
         if fnmatch.fnmatchcase("refs/heads/" + branch.casefold(), ref):
             return "worktree branch matches a protected branch"
-    if len(words) == 4 and words[3] not in ("HEAD", "main", "master"):
-        if not any(words[3] in (remote + "/main", remote + "/master")
-                   for remote in settings["allowed_remotes"]):
+    if len(words) == 2 and words[1] not in ("HEAD", "main", "master", "refs/heads/main", "refs/heads/master"):
+        base = words[1][len("refs/remotes/"):] if words[1].startswith("refs/remotes/") else words[1]
+        if not any(base in (remote + "/main", remote + "/master") for remote in settings["allowed_remotes"]):
             return reason
     return None
+
+
+def _same_folder(path):
+    if os.name == "nt":
+        path = re.sub(r"^/([A-Za-z])(?:/|$)", r"\1:/", path)  # as Git Bash writes a drive
+    return os.path.normcase(os.path.realpath(path))
 
 
 def _submodule(args):
@@ -271,11 +304,44 @@ def _reflog(args):
     return "reflog changes are not in the allowlist"
 
 
-def _subcommand(name, args, cfg):
+def subcommand(args):
+    """(subcommand, its arguments) of the words after `git`, past the options that change nothing."""
+    while args and args[0] in GLOBAL_OPTIONS:
+        args = args[1:]
+    if len(args) > 2 and args[0] == "-C":
+        args = args[2:]  # one only: a second is left in place and is no subcommand
+    return (args[0], args[1:]) if args else ("", [])
+
+
+def reads_only(name, args):
+    """True when an allowed form of this subcommand changes nothing, whichever repository it is run in."""
+    if name in ("--version", "--help"):
+        return not args
     if name in READ_ONLY:
+        return name != "help" and not (name == "hash-object" and args)
+    if name == "worktree":
+        return args[:1] == ["list"]
+    if name == "stash":
+        return args[:1] in (["list"], ["show"])
+    if name == "config":
+        # These two may also be set. Every other key has reading forms only.
+        words = [a for a in args if not a.startswith("-")]
+        return (not any(a.lower() in ("user.name", "user.email") for a in args)
+                or any(a.startswith("--get") for a in args) or words[:1] == ["get"] or len(words) == 1)
+    if name in ("remote", "reflog"):
+        return True  # their other forms are not allowed at all
+    if name in ("branch", "tag"):
+        return not args or args[0].startswith("-")
+    return False
+
+
+def _subcommand(name, args, cfg, roots):
+    if name in READ_ONLY or name == "reflog" or (name == "stash" and args[:1] in (["list"], ["show"])):
+        own = READ_REFUSED_FOR.get(name)
         for word in args:
-            if READ_REFUSED.match(word):
+            if READ_REFUSED.match(word) or (own and own.match(word)):
                 return f"{name} {word.split('=', 1)[0]} can run a program or write a file"
+    if name in READ_ONLY:
         return None
     if name in LOCAL:
         return None
@@ -285,7 +351,7 @@ def _subcommand(name, args, cfg):
               "remote": _remote, "config": _config, "reset": _reset, "stash": _stash, "tag": _tag,
               "clean": _clean, "submodule": _submodule, "reflog": _reflog}
     if name == "worktree":
-        return _worktree(args, cfg["git"])
+        return _worktree(args, cfg["git"], roots)
     if name == "push":
         return _push(args, cfg["git"]["allowed_remotes"])
     if name == "fetch":
@@ -358,10 +424,19 @@ def git_dir_write(segment):
     return None
 
 
-def violation(segment, cfg):
+# `rtk proxy` runs the command as it stands. Clearing a token leaves git with less than it had.
+WRAPPED = re.compile(r"^\s*(?:rtk\s+proxy\s+|env\s+(?:-u\s+(?:GITHUB_TOKEN|GH_TOKEN)\s+)+)(?=git\s)")
+
+
+def unwrapped(segment):
+    return WRAPPED.sub("", segment)
+
+
+def violation(segment, cfg, roots=tuple):
     """Why this command segment is not an allowed form while autonomy is on, or None."""
     if not GIT_WORD.search(segment):
         return None
+    wrapped, segment = segment, unwrapped(segment)
     found = FIRST_WORD.match(segment)
     raw_first = next((g for g in found.groups() if g is not None), "") if found else ""
     first = os.path.basename(raw_first.replace("\\", "/")).lower()
@@ -380,11 +455,15 @@ def violation(segment, cfg):
     args = words[1:]
     while args and args[0] in GLOBAL_OPTIONS:
         args = args[1:]
-    if not args:
+    if not args or args in (["--version"], ["--help"]):
         return None
-    if args[0].startswith("-"):
+    name, rest = subcommand(args)
+    # Another repository may be read, or fetched into, but not changed.
+    elsewhere = args[0] == "-C" and len(args) > 2 and not args[1].startswith("-") and not GLOB.search(args[1])
+    if args[0].startswith("-") and not (elsewhere and (name == "fetch" or reads_only(name, rest))):
         return f"git option {args[0].split('=', 1)[0]} before the subcommand is not in the allowlist"
-    name, rest = args[0], args[1:]
+    if wrapped != segment and not (name == "fetch" or reads_only(name, rest)):
+        return "git run through another program, whose arguments cannot be read"
     if any(GLOB.search(word) for word in rest if word.startswith("-")) or _option_globs(segment):
         return "a wildcard that the shell could expand into an option"
-    return _subcommand(name, rest, cfg)
+    return _subcommand(name, rest, cfg, roots)
