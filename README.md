@@ -514,7 +514,10 @@ Work that is not accepted is kept as a commit under
 branch goes back to the last accepted commit. Files that git ignores are in
 neither. They stay in the worktree until you clean up, or move to
 `artifacts/leftover.<n>` in the run's folder when only the rejected work ignored
-them.
+them. A file that the builder staged, or committed itself, and then deleted from
+the worktree is in a further commit under the same refs, which the task's reason
+names. Such a task is never offered for approval: approving would bring back the
+files of the worktree only.
 
 **Lane 3.** When the builder asks for something that needs your approval, the
 task waits and independent tasks go on. The report prints the exact
@@ -528,6 +531,11 @@ Protected edits, pushes and secret findings cannot be resumed by an approval.
 its task is ready again. After a crash or a power cut, `--resume` does the same.
 A task that was stopped after an approved command had started goes to
 `needs_review` instead, since only you can tell how far the command got.
+A crash while the branch and the worktree are being made can be resumed too, also
+with a branch name of your own (`--branch`). The run knows that branch by the one
+entry it wrote into the branch's reflog, so a branch of that name that somebody
+else made is never taken over. If a lock file of that branch is left, the resume
+names it and stops: delete it when no git is running, then resume.
 A review that was on its way when the run ended is never taken over; the task is
 built and reviewed again. `--retry <task id>` tries a failed task again. It
 cannot go past the retry limit, because the report would not accept such an
