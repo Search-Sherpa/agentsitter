@@ -36,6 +36,28 @@ class SuperviseRuleTest(unittest.TestCase):
                                  (codes.APPROVE_REFUSED, "terminal-only", ""), command)
         self.assertEqual(list(st.approvals.iterdir()), [])
 
+    def test_the_entry_point_module_and_file_are_the_same_program(self):
+        rules = {"approve 0123abcd": "self-approval", "auto on --ttl 60": "governance-auto",
+                 "supervise --manifest t": "governance-supervise"}
+        for start in ("python -m agentsitter.__main__", "python3 -I -m agentsitter.__main__", 'python -m "agentsitter.__main__"',
+                      "python agentsitter/__main__.py", "python ./agentsitter/__main__.py",
+                      r"python.exe .\agentsitter\__main__.py", 'python "/opt/my tools/agentsitter/__main__.py"',
+                      "python ./agentsitter", 'python "/opt/my tools/agentsitter/"', "python -magentsitter",
+                      "python -I -magentsitter.__main__", "py -m babysitter.__main__", "python -m agent_babysitter.__main__"):
+            for words, rule in rules.items():
+                with self.subTest(start=start, words=words):
+                    found = lanes.classify(f"{start} {words}", self.tmp, config.defaults(), env=self.env)
+                    self.assertIn((rule, True), [(m.rule_id, m.terminal_only) for m in found.matches])
+        for command in ("python -m agentsitter.__main__ status", "python agentsitter/__main__.py auto status",
+                        "python other/__main__.py approve x", "python my_agentsitter/__main__.py approve x",
+                        "ls agentsitter/__main__.py auto.py supervise.py", "ls agentsitter supervise-notes.md", "python -m agentsitter.__main__x supervise"):
+            self.assertEqual(lanes.classify(command, self.tmp, config.defaults(), env=self.env).lane, 1, command)
+        for start in ("python -m agentsitter.__main__", "python3 -I -m agentsitter", "py -m agentsitter", "agentsitter",
+                      "python agentsitter/__main__.py", '"/opt/python3" -m "agentsitter.__main__"'):
+            wrapped = enforce.check_command(start + " run -- npm publish", self.tmp, config.defaults(), self.env,
+                                            state.for_project(self.tmp, self.env), mode="hook")
+            self.assertIn("without the `agentsitter run --` wrapper", wrapped.message, start)
+
     def test_other_commands_are_left_alone(self):
         for command in ("agentsitter report", "agentsitter status", "agentsitter requests", "agentsitter supervised",
                         "python -m unittest tests.test_supervise", "cat agentsitter_supervise.md"):

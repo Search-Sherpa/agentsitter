@@ -8,6 +8,22 @@ any release may change behaviour.
 
 Development version, not a release. It holds what is on `main` since 0.2.1.
 
+Fewer approvals for work that changes nothing.
+
+- A command line on which every command is known to only read is lane 1, whatever
+  words it holds: a search for `npm publish`, a look at the harness settings, a
+  listing of the state folder. The content of the config and state folders, your own
+  rules and protected paths, and git's state files stay gated for reading too.
+- `agentsitter classify -- <command>` and `check -- <command>` no longer count as the
+  command they ask about.
+- With autonomous feature branches on, these are routine: `git --version`,
+  `git config <key>`, `git -C <path>` before a reading command or `fetch`, the same
+  behind `rtk proxy` or `env -u GITHUB_TOKEN -u GH_TOKEN`, and every order of words
+  and full path that names the same new `.worktrees/NAME` checkout.
+- With it on, `git diff --outp=x` and other shortened spellings of the refused options
+  are refused as well, and `git hash-object -w` in any position. `git diff -w` is not.
+- A blocked command says which rules matched.
+
 Supervised runs (`agentsitter supervise`), started by a person only.
 
 - New `agentsitter supervise --manifest|--resume|--cleanup`: a host-side process
@@ -52,6 +68,18 @@ Documentation.
   from the primary checkout of a linked worktree. It says so on stderr when no
   private list was applied, fails when a named list cannot be read, and reports
   a private term by its number, never by its text.
+
+Review and enforcement.
+
+- `agentsitter checkpoint` and the `Stop` hook now also cover commits that went
+  through without a signature, until a consult verdict covers them. Before, the same
+  work needed a review only as long as it was not committed.
+- The decision id of a change set no longer depends on what is staged or committed.
+  A verdict from before this change does not carry over.
+- `python -m agentsitter.__main__`, `python agentsitter/__main__.py`,
+  `python path/to/agentsitter` and `python -magentsitter` are held to the same rules as
+  `agentsitter` for `approve`, `auto on`, `auto off` and
+  `supervise`. Those commands refused agent sessions already; now the rules do too.
 
 Opt-in bounded autonomous continuation (`agentsitter auto`), off by default.
 
