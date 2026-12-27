@@ -7,7 +7,7 @@
 > renames it). It reduces the chance that an agent takes an irreversible step unnoticed; it
 > is not a sandbox. Read [what it does not enforce](#what-this-does-and-does-not-enforce) first.
 
-Agentsitter puts three lanes of governance around an autonomous coding
+By default, Agentsitter puts three lanes of governance around an autonomous coding
 agent. Routine commands run without fuss. Non-trivial commands, such as adding
 a dependency, need one consult with an advisor CLI from a different model
 family on record first. Irreversible commands, such as a commit, a push or a
@@ -17,6 +17,39 @@ action (a table below says to what, for each kind of action) and checked with
 Python package plus four shell wrappers for advisor CLIs. It is meant to let an
 agent keep working on its own while the decisions that matter still reach a
 second model or a person.
+
+## Advisor-only mode for personal use
+
+Run `agentsitter status` to see your builder family and configured advisors.
+Start with one seat. Choose `architecture` for design decisions, `ux` for the
+user experience or `code` for implementation review. If the answer leaves a
+decision open, use `tiebreak`. When that points to the same advisor, choose a
+different family with `--advisor`. Status only reads settings. It makes no
+model calls and does not verify logins.
+
+```sh
+agentsitter consult --seat architecture --decision storage --brief-file question.md
+```
+
+To use just the advisors, install this version first. In your own
+`~/.config/agentsitter/config.json`, add the top-level field
+`"mode": "advisor-only"`. Keep existing advisor settings. Run
+`agentsitter status` from the project and check that the hooks use the same
+installation. To restore enforcement, set `"mode": "governed"` or remove the
+field. Finish supervised runs and turn off active continuation before switching.
+
+**This setting affects every project using that user config.** In advisor-only
+mode, Git hooks allow pushes, protected branches, merges and rebases. If
+`git.autonomous_feature_branch` is enabled, its checks only warn, even on
+possible secrets. Shell actions such as publishing or deleting files can run
+without signatures. Existing project rules and host permissions still apply.
+Agentsitter refuses protected edits, self-protection matches and terminal-only
+agent actions without creating requests. Existing signatures stay unused.
+Checks and checkpoints give advice. The stop hook allows the session to end.
+Explicit consults still enforce family separation and budget limits. Only a
+person at a terminal can reset the budget. Supervised runs require governed mode.
+
+The remaining instructions describe governed mode unless stated otherwise.
 
 ## The three lanes
 
@@ -318,6 +351,12 @@ changes (a merge is judged by what differs from all its parents), it looks for:
 - private key headers, GitHub, AWS, OpenAI, Anthropic, Google, Stripe (live),
   Slack and npm token formats, and a long high-entropy value assigned to a name
   such as `secret`, `token`, `password` or `api_key`.
+
+For the generic high-entropy check only, a push discounts an exact line
+already present in the same regular file in its single parent. Extra copies,
+changed lines, new paths and recognized credential formats still count.
+Every commit in the push is checked, so removing a new value later still
+leaves a finding. Supervised reviews retain the full-file check.
 
 A finding names the kind, the path and a short commit id. It never repeats the
 matched text. This is a tripwire for accidents, not a secret manager: a
@@ -680,7 +719,8 @@ working tree all day. Unknown top-level keys are an error.
 | `approval.namespace` | `"agentsitter"` | The `ssh-keygen -Y` namespace. Must match `namespaces=` in the allowed-signers line. |
 | `approval.ttl_seconds` | `900` | How long a signed approval stays valid. |
 | `host_family` | `null` | The builder family when `AGENTSITTER_HOST_FAMILY` is not set. |
-| `family_markers` | `{"CLAUDECODE": "claude", "GEMINI_CLI": "gemini"}` | Environment variables that identify the running family. A declared family that contradicts a marker fails closed. |
+| `mode` | `"governed"` | Set `"advisor-only"` only in the standard user config to make consultations optional and remove signature requests. |
+| `family_markers` | `{"CLAUDECODE": "claude", "GEMINI_CLI": "gemini", "CODEX_THREAD_ID": "codex"}` | Environment variables that identify the running family. A declared family that contradicts a marker fails closed. |
 | `budget.per_decision` | `2` | Consult attempts allowed per decision. |
 | `budget.per_window` | `6` | Consults allowed until the approver resets the budget. |
 | `advisors.<family>.model` | `null` | Model passed to that advisor's CLI. `null` uses the CLI's default, except that the Gemini wrapper requires a `gemini-*` model. |

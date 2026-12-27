@@ -22,6 +22,7 @@ from . import helpers
 
 BLOCK = 2  # agent-harness hook protocol: exit 2 blocks
 ZERO = "0" * 40
+ASSIGNMENT = "auth_token: " + "AbCdEfGhIj1234567890xyz"
 
 
 def fake_github():
@@ -152,8 +153,9 @@ class ScannerTest(unittest.TestCase):
                       gitscan.content_findings(("s=" + fake_google_secret()).encode("ascii")))
 
     def test_a_high_entropy_value_next_to_a_secret_like_name_is_found(self):
-        for text in ('api_key = "q8Zr2VtN6xLm4PwK9sYb3HdC7fGa5JeU"', "DB_PASSWORD=9f86d081884c7d659a2feaa0c55ad015",
-                     '{"client_secret": "q8Zr2VtN6xLm4PwK9sYb3HdC7fGa5JeU"}', "auth_token: AbCdEfGhIj1234567890xyz"):
+        value = "q8Zr2VtN6xLm4PwK9sYb3HdC7fGa5JeU"
+        for text in (f'api_key = "{value}"', "DB_PASSWORD=" + "9f86d081884c7d659a2feaa0c55ad015",
+                     json.dumps({"client_secret": value}), ASSIGNMENT):
             with self.subTest(text=text):
                 self.assertTrue(gitscan.content_findings(text.encode("ascii")), text)
 
@@ -1029,6 +1031,28 @@ class FailClosedTest(Fixture):
     def test_a_clean_feature_push_is_allowed(self):
         allowed, reason = self.decide(self.line())
         self.assertTrue(allowed, reason)
+
+    def test_unchanged_heuristic_line_is_discounted_only_for_a_push(self):
+        line = ASSIGNMENT + "\n"
+        self.assertEqual(self.commit("a.txt", line).returncode, 0)
+        base = self.head()
+        self.assertEqual(self.commit("a.txt", "new text\n" + line).returncode, 0)
+        self.assertTrue(self.decide(self.line(remote=base))[0])
+        self.assertTrue(gitscan.scan_commit_range(gitscan.Git(), base, self.head(), 4096))
+        self.assertFalse(self.decide(self.line())[0])  # introduced within this push
+        self.assertEqual(self.commit("b.txt", "new text\n" + line).returncode, 0)
+        self.assertFalse(self.decide(self.line(remote=base))[0])  # same blob at a new path
+
+    def test_repeated_or_changed_assignment_and_known_tokens_still_count(self):
+        line = ASSIGNMENT + "\n"
+        for initial, updated in [(line, line * 2), (line, line.replace("xyz", "abc")),
+                                 (fake_stripe(), "more\n" + fake_stripe())]:
+            self.assertEqual(self.commit("a.txt", initial).returncode, 0)
+            base = self.head()
+            self.assertEqual(self.commit("a.txt", updated).returncode, 0)
+            self.assertFalse(self.decide(self.line(remote=base))[0])
+            self.assertEqual(self.commit("a.txt", "removed\n").returncode, 0)
+            self.assertFalse(self.decide(self.line(remote=base))[0])
 
     def test_the_setting_off_allows_nothing(self):
         cfg = config.merge(self.cfg, {"git": {"autonomous_feature_branch": False}})

@@ -18,6 +18,8 @@ SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
 EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"})
 
 DEFAULTS = {
+    # Only the user configuration can select advisory operation.
+    "mode": "governed",
     # Who signs approvals. `identity` is the principal in the allowed-signers file.
     "approver": {
         "name": "the approver",
@@ -30,7 +32,7 @@ DEFAULTS = {
     # AGENTSITTER_HOST_FAMILY; unknown means every consult fails closed.
     "host_family": None,
     # Environment variables that prove which family is running, when present.
-    "family_markers": {"CLAUDECODE": "claude", "GEMINI_CLI": "gemini"},
+    "family_markers": {"CLAUDECODE": "claude", "GEMINI_CLI": "gemini", "CODEX_THREAD_ID": "codex"},
     "budget": {"per_decision": 2, "per_window": 6},
     # `model: null` means "use the CLI's own default model".
     "advisors": {
@@ -326,6 +328,8 @@ def validate_supervise(section):
 
 
 def validate(cfg):
+    if cfg["mode"] not in ("governed", "advisor-only"):
+        raise ConfigError("mode must be governed or advisor-only")
     unknown = set(cfg) - set(DEFAULTS)
     if unknown:
         raise ConfigError(f"unknown config keys: {', '.join(sorted(unknown))}")
@@ -374,6 +378,15 @@ def validate(cfg):
     return cfg
 
 
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ConfigError(f"duplicate config key: {key}")
+        result[key] = value
+    return result
+
+
 def load(env=None):
     """Defaults, overlaid with the user config file when it exists."""
     env = os.environ if env is None else env
@@ -381,7 +394,7 @@ def load(env=None):
     path = config_path(env)
     if path.is_file():
         try:
-            override = json.loads(path.read_text(encoding="utf-8"))
+            override = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
         except (OSError, ValueError) as exc:
             raise ConfigError(f"cannot read {path}: {exc}") from exc
         if not isinstance(override, dict):
@@ -390,7 +403,13 @@ def load(env=None):
     elif env.get("AGENTSITTER_CONFIG"):
         raise ConfigError(f"AGENTSITTER_CONFIG points at a missing file: {path}")
     try:
-        return validate(cfg)
+        validate(cfg)
+        if cfg["mode"] == "advisor-only":
+            if env.get("AGENTSITTER_SUPERVISE_RUN"):
+                raise ConfigError("supervised sessions require governed mode")
+            if path != home(env) / ".config" / "agentsitter" / "config.json":
+                raise ConfigError("advisor-only requires the standard user config path")
+        return cfg
     except (AttributeError, KeyError, TypeError) as exc:
         # A section of the wrong type (null, a list, a string) surfaces here.
         raise ConfigError(f"{path} has a section of the wrong shape: {exc}") from exc

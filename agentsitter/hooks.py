@@ -210,6 +210,19 @@ def git_action(name, argv, stdin_text):
 def git_hook(name, argv, stdin_text, cfg, env):
     from . import enforce
 
+    if cfg["mode"] == "advisor-only":
+        if name == "pre-push" and not (stdin_text or "").strip():
+            return codes.OK
+        reason = "no branch check configured"
+        if name in AUTONOMOUS_HOOKS and cfg["git"]["autonomous_feature_branch"]:
+            allowed, reason = gitpolicy.decide(name, argv, stdin_text, cfg)
+            if not allowed:
+                print(f"agentsitter: advisor-only warning: {reason}", file=sys.stderr)
+        st = state_mod.for_project(lanes.project_root(os.getcwd()), env)
+        st.append("audit", {"git_hook": name, "lane": 3, "status": "advisor-only",
+                            "code": codes.OK, "reason": reason[:500]})
+        return codes.OK
+
     toplevel, action = git_action(name, list(argv), stdin_text)
     if action is None:
         return codes.OK
@@ -317,7 +330,8 @@ def agent_hook_payload(payload, cfg, env):
     st = state_mod.for_project(lanes.project_root(cwd), env)
 
     if event == "PreToolUse":
-        auto.observe_session(payload, cfg, st)
+        if cfg["mode"] == "governed":
+            auto.observe_session(payload, cfg, st)
         tool = payload.get("tool_name")
         tool_input = payload.get("tool_input") or {}
         if (tool in SHELL_TOOLS or tool in EDIT_TOOLS) and not isinstance(tool_input, dict):
@@ -354,6 +368,9 @@ def agent_hook_payload(payload, cfg, env):
                        if protected(path, cfg, env) or protected(os.path.realpath(raw), cfg, env)]
             if not guarded:
                 return 0
+            if cfg["mode"] == "advisor-only":
+                print("agentsitter: protected edit refused. Advisor-only mode has no approval queue.", file=sys.stderr)
+                return 2
             path = guarded[0]
             action = {"kind": "edit", "tool": tool, "path": path, "input_sha256": gate.detail_digest(tool_input)}
             if tool == PATCH_TOOL:
@@ -366,14 +383,14 @@ def agent_hook_payload(payload, cfg, env):
                 auto.record_opened_request(st, cfg, outcome.request_id, session_id=payload.get("session_id"))
             print(f"agentsitter: {outcome.message}", file=sys.stderr)
             return 2
-        if tool in set(cfg["auto"]["question_tools"]):
+        if cfg["mode"] == "governed" and tool in set(cfg["auto"]["question_tools"]):
             code, message = auto.on_question(payload, cfg, st)
             if code != 0 and message:
                 print(f"agentsitter: {message}", file=sys.stderr)
             return code
         return 0
 
-    if event == "Stop":
+    if event == "Stop" and cfg["mode"] == "governed":
         result = auto.on_stop(payload, cfg, env, st)
         if result is not None:
             code, message = result

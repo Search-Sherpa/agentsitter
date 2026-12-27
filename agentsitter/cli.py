@@ -241,10 +241,14 @@ def cmd_budget(args):
     cfg = config.load(os.environ)
     st = _state()
     consults = len(st.records("consults"))
-    action = {"kind": "budget-reset", "project": st.root.name, "consults": consults}
-    outcome = enforce.approval_outcome(st, action, cfg, os.environ, True, 3, "Resetting the consult budget")
-    if outcome.code != codes.OK:
-        return _fail(outcome.message, outcome.code)
+    if cfg["mode"] == "advisor-only":
+        if _agent_session_reason(cfg):
+            return _fail("Budget reset requires a personal terminal.", codes.APPROVE_REFUSED)
+    else:
+        action = {"kind": "budget-reset", "project": st.root.name, "consults": consults}
+        outcome = enforce.approval_outcome(st, action, cfg, os.environ, True, 3, "Resetting the consult budget")
+        if outcome.code != codes.OK:
+            return _fail(outcome.message, outcome.code)
     st.append("budget-resets", {"consults_before": consults})
     print("Consult budget reset.")
     return codes.OK
@@ -297,7 +301,15 @@ def cmd_status(args):
         family = "unknown: consults will fail closed"
     root = lanes.project_root(os.getcwd())
     budget = cfg["budget"]
+    print(f"mode: {cfg['mode']}")
     print(f"builder family: {family}")
+    if family in config.FAMILIES:
+        print("Ask one advisor by task. For a second opinion, use a different family.")
+        for seat in config.SEATS:
+            advisor, model, _ = consult.route(cfg, family, seat)
+            label = model or ("model required" if advisor == "gemini" else "CLI default")
+            print(f"  {seat}: {advisor} ({label})")
+        print("If the tiebreak family already answered, choose another listed family with --advisor.")
     print(f"consults this window: {len(consult.window(st))} of {budget['per_window']} "
           f"(per decision: {budget['per_decision']})")
     present = [name for name in hooks.HOOK_NAMES if hooks.installed(root, name)]
@@ -305,6 +317,10 @@ def cmd_status(args):
     old = [name for name in hooks.HOOK_NAMES if hooks.stale(root, name)]
     if old:
         print(f"git hooks to reinstall (written by another interpreter or release): {', '.join(old)}")
+    if cfg["mode"] == "advisor-only":
+        print("No signed approvals or required consults. Protected operations remain restricted.")
+        print("Git branch checks: " + ("warnings only" if cfg["git"]["autonomous_feature_branch"] else "off"))
+        return codes.OK
     for line in _autonomy_status(cfg, root):
         print(line)
     anchor = config.allowed_signers_path(cfg, os.environ)
@@ -323,6 +339,12 @@ def cmd_status(args):
 def cmd_auto(args):
     cfg = config.load(os.environ)
     action = args.auto_action
+    if cfg["mode"] == "advisor-only" and action != "off":
+        if action == "status":
+            print(json.dumps({"enabled": False, "status": "inactive"}) if args.json else
+                  "Autonomous continuation: inactive in advisor-only mode")
+            return codes.OK
+        return _fail("Autonomous continuation requires governed mode.", codes.USAGE)
     if action == "status":
         info = auto.status(_state(), cfg, os.environ)
         if args.json:
@@ -412,6 +434,8 @@ def cmd_supervise(args):
     cwd, out = os.getcwd(), functools.partial(print, flush=True)
     if args.cleanup:
         return supervise.cleanup(cwd, os.environ, args.cleanup, out=out)
+    if cfg["mode"] == "advisor-only":
+        return _fail("Supervised runs require governed mode.", codes.USAGE)
     if args.resume:
         return supervise.resume(cwd, cfg, os.environ, args.resume, args.max_hours, args.max_consults,
                                 retry=args.retry, yes=args.yes, out=out)

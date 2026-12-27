@@ -5,6 +5,17 @@ description: How to work under agentsitter governance - keep building, consult a
 
 # Working under agentsitter
 
+Run `agentsitter status` first. If it reports `advisor-only`, choose a seat
+from the displayed routes. Start with one advisor for architecture, user
+experience (`ux`) or code review. Use `agentsitter consult --seat <seat>
+--decision <id> --brief-file <file>` when helpful. If still undecided, use
+`tiebreak` with a different family, using `--advisor` if the route repeats.
+Verify the advice. If a consult is unavailable, continue with local evidence.
+Never send a signature request in this mode. Respect protected refusals,
+inspect Git warnings, and follow the project's own permission rules.
+
+The procedure below applies in governed mode.
+
 You are a coding agent in a governed session. Keep working without waiting on
 the approver for routine and non-trivial decisions. Only irreversible actions
 wait for the approver, and even then you finish all the preparation first.

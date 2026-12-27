@@ -238,7 +238,8 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     chdir = _changes_directory(command)
     live, deferred_to_git = [], False
     for match in result.matches:
-        if match.lane == 3 and match.git_hook and _git_hook_covers(match, command, cwd, chdir, cfg["git"]["autonomous_feature_branch"]):
+        if cfg["mode"] == "governed" and match.lane == 3 and match.git_hook and _git_hook_covers(
+                match, command, cwd, chdir, cfg["git"]["autonomous_feature_branch"]):
             deferred_to_git = True
             continue
         live.append(match)
@@ -249,6 +250,15 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
         outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "terminal-only",
                           f"{shown} can only be run by the approver in their own terminal; "
                           "refusing without opening an approval request.")
+    elif cfg["mode"] == "advisor-only":
+        if any(m.category == "self-protection" or m.rule_id == "env-file-write" for m in live):
+            outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "protected",
+                              "Protected operation refused. Advisor-only mode has no approval queue.")
+        else:
+            seat = result.seat if any(m.lane == 2 for m in live) else ""
+            outcome = Outcome(codes.OK, result.lane, "advisor-only",
+                              f"Advisor-only mode. Lane {result.lane} is informational.",
+                              decision=gate.action_digest(action) if seat else "", seat=seat)
     elif mode == "hook" and any(m.lane == 3 for m in live) and RUN_PREFIX.match(command):
         # Approving here and again inside `agentsitter run` would spend the approval
         # twice, so the hook sends the agent to the unwrapped command instead.
@@ -406,4 +416,7 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     if not reasons:
         return Outcome(codes.OK, 1, "routine", f"Change set is routine ({len(files)} files, {lines} lines).")
     what = "This change set (" + "; ".join(reasons) + ")"
+    if cfg["mode"] == "advisor-only":
+        return Outcome(codes.OK, 2, "advisor-only", f"{what} merits a code consult.",
+                       decision="changeset:" + digest.hexdigest(), seat="code")
     return consult_outcome(state, cfg, "changeset:" + digest.hexdigest(), "code", 2, what)
