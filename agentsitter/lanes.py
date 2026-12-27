@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import config as config_mod
-from . import gitallow
+from . import gitallow, reading
 
 # A command word must not be glued to a path or another word on its left,
 # and a subcommand must not continue into a longer word on its right.
@@ -133,6 +133,10 @@ BUILTIN_RULES = [
 ]
 
 PACKAGE_DIR = Path(__file__).resolve().parent
+# Where the approver's key, the trust anchor and the approvals are. Reading is gated here too.
+KEY_FOLDERS = re.compile(r"(?:\.config|\.local[/\\]state)[/\\](?:agentsitter|agent-babysitter)", re.IGNORECASE)
+# These hold for a line that only reads as well: the config's own rules, and git's state files.
+READING_IS_GATED = {"git-state-files"}
 
 
 def _path_spellings(path):
@@ -378,6 +382,20 @@ def project_root(cwd, timeout=10):
     return Path(cwd)
 
 
+def repository_roots(cwd, timeout=10):
+    """The top folder of the checkout that holds cwd, and that of the main checkout it belongs to."""
+    roots = [str(project_root(cwd))]
+    try:
+        done = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                              capture_output=True, timeout=timeout)
+        common = Path(done.stdout.decode("utf-8", "replace").strip())
+        if done.returncode == 0 and common.name == ".git":
+            roots.append(str(common.parent))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return roots
+
+
 def _norm(path):
     return os.path.normcase(os.path.realpath(str(path)))
 
@@ -526,6 +544,59 @@ def _segment_targets_state(segment, cwd, state_root_path, env):
     return False
 
 
+# Options after which the first plain word of a grep is still its pattern.
+_PATTERN_FOLLOWS = re.compile(r"-[cHhiLlnoqrRsvwxEFGP]+|--(?:include|exclude|exclude-dir|color)=.*|--(?:count|ignore-case|line-number)")
+
+
+def _trust_anchor_named(words):
+    """True when a word may name the trust anchor. A search for the word itself does not."""
+    if words[:2] == ["git", "grep"]:
+        words = words[1:]
+    args = words[1:]
+    named = [at for at, word in enumerate(args) if "allowed_signers" in word.lower()]
+    options = [word for word in args if word.startswith("-")]
+    pattern = None
+    if re.search(r"grep|^rg$", words[0], re.IGNORECASE) and all(_PATTERN_FOLLOWS.fullmatch(o) for o in options):
+        pattern = next((at for at, word in enumerate(args) if not word.startswith("-")), None)
+    elif words[0].lower() == "select-string":
+        pattern = 1 if args[0].lower() == "-pattern" else 0 if not args[0].startswith("-") else None
+    return any(at != pattern for at in named)
+
+
+def _names_a_key_file(segment, cwd, cfg, state_root_path, env):
+    """True when a segment names the state, the config, the trust anchor or the signing key, however written."""
+    places = [state_root_path, config_mod.config_path(env), config_mod.allowed_signers_path(cfg, env)]
+    if cfg["approver"].get("signing_key"):
+        places.append(Path(cfg["approver"]["signing_key"]).expanduser())
+    try:
+        words = shlex.split(segment, posix=True)
+    except ValueError:
+        return True
+    texts = [text.replace("\\", "/").lower() for text in (segment, " ".join(words))]
+    return (any(KEY_FOLDERS.search(text) for text in texts)
+            or any(spelling in text for place in places for spelling in _path_spellings(place) for text in texts)
+            or any(_segment_targets_state(segment, cwd, place, env) for place in places)
+            # After a change of directory only the name is left.
+            or len(words) > 1 and _trust_anchor_named(words))
+
+
+def _readers(command, cwd, cfg, state_root_path, env):
+    """The segments of a line that can only read, for which the text rules are not asked.
+
+    What the key folders hold stays gated: only the names in them may be listed, and not
+    beside a command that PowerShell would hand the files themselves."""
+    found = reading.readers(command, split_segments, cfg)
+    exempt = {}
+    for segment, (kind, _) in found.items():
+        if kind == reading.NEUTRAL:
+            continue
+        if kind != reading.QUERY and _names_a_key_file(segment, cwd, cfg, state_root_path, env):
+            if kind != reading.NAMES or any(word in reading.OPENS_WHAT_IT_IS_PIPED for _, word in found.values()):
+                continue
+        exempt[segment] = kind
+    return exempt
+
+
 def classify(command, cwd, cfg, env=None):
     """Classify one shell command line. Returns a Classification."""
     rules, disabled = active_rules(cfg)
@@ -533,12 +604,17 @@ def classify(command, cwd, cfg, env=None):
     state_root_path = config_mod.state_root(env)
     state_spellings = _path_spellings(state_root_path)
     matches, chdir_seen, root = [], False, None
+    own_rules = {id(rule) for rule in cfg["rules"]["extra"]}
+    readers = _readers(command, cwd, cfg, state_root_path, env)
     for segment in split_segments(strip_heredocs(command)):
         forms = [segment]
         normalized = _normalized(segment)
+        reads = segment in readers
         if normalized and normalized != segment:
             forms.append(normalized)
         for rule in rules:
+            if reads and id(rule) not in own_rules and rule["id"] not in READING_IS_GATED:
+                continue
             for text in forms:
                 if not re.search(rule["pattern"], text, re.IGNORECASE):
                     continue
@@ -553,17 +629,20 @@ def classify(command, cwd, cfg, env=None):
         slashed = segment.replace("\\", "/")
         lowered_forms = (slashed.lower(), normalized.replace("\\", "/").lower())
         if "protected-path" not in disabled and any(
-                re.search(pattern, slashed, re.IGNORECASE) for pattern in cfg["protected_paths"]):
+                re.search(pattern, slashed, re.IGNORECASE) for pattern in cfg["protected_paths"]
+                # The harness settings may be read. A path a person added is held as before.
+                if not (reads and pattern in config_mod.DEFAULTS["protected_paths"])):
             matches.append(Match("protected-path", 3, "self-protection", segment))
-        if "governance-code" not in disabled and any(
+        if not reads and "governance-code" not in disabled and any(
                 spelling in form for spelling in _package_spellings() for form in lowered_forms):
             matches.append(Match("governance-code", 3, "self-protection", segment))
-        if "governance-state" not in disabled and (
+        if not reads and "governance-state" not in disabled and (
                 any(spelling in form for spelling in state_spellings for form in lowered_forms)
                 or _segment_targets_state(segment, cwd, state_root_path, env)):
             matches.append(Match("governance-state", 3, "self-protection", segment))
-        if autonomous:
-            reason = gitallow.violation(segment, cfg) or gitallow.git_dir_write(segment)
+        if autonomous and not reads:
+            # After a change of directory the repository is not known from cwd.
+            reason = gitallow.violation(segment, cfg, tuple if chdir_seen else lambda: repository_roots(cwd)) or gitallow.git_dir_write(segment)
             if reason:
                 matches.append(Match("git-allowlist", 3, "git", segment, reason=reason))
         word, args, piped = _command_and_args(segment)

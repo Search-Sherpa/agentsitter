@@ -12,7 +12,9 @@ wait for the approver, and even then you finish all the preparation first.
 ## The three lanes
 
 - Lane 1, routine: reversible work such as reading, editing source, running
-  tests, `git status`, deleting scratch output. It runs.
+  tests, `git status`, deleting scratch output. It runs. A line made up only of
+  known reading commands is routine whatever words it holds, so keep reading and
+  changing on separate lines, without `$` or loops.
 - Lane 2, non-trivial: dependency changes, schema migrations you author, a big
   or sensitive change set. It runs once one consult with an advisor from a
   different model family is on record for that exact decision.
@@ -61,7 +63,8 @@ protected branch (`main`, `master` and the remote's default branch).
   from the history (do not just delete it in a later commit), then push again.
 - Use plain forms: `git commit -m "..."`, `git push origin <branch>`,
   `git checkout -b <new>`, `git fetch`. With the setting on, any git
-  form outside a short allowlist (options before the subcommand, `$` or
+  form outside a short allowlist (options before the subcommand other than
+  `git -C <path>` for reading and `fetch`, `$` or
   backticks on the line, `git -c`, `bash -c "git ..."`) needs an approval.
 - Do not amend, rebase, force-push or use `--no-verify`. Those stay lane 3,
   and a rebase or merge commit always needs an approval.
