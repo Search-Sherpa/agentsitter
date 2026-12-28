@@ -8,6 +8,24 @@ any release may change behaviour.
 
 Development version, not a release. It holds what is on `main` since 0.2.1.
 
+Owner mode for repositories you list.
+
+- New `git.autonomous_repositories` (default `[]`): absolute paths of main checkouts.
+  With `git.autonomous_feature_branch` on, a merge of an allowed remote's default branch
+  into a feature branch needs no signature there, nor does a `gh pr merge` pinned with
+  `--match-head-commit` to a commit that another model family approved.
+- `agentsitter consult --decision pr-merge:<sha>` checks that `HEAD` is that commit and
+  adds the real diff to the brief. Only a plain `VERDICT: APPROVE` on the first line
+  counts for it, and failed consults never unlock the merge.
+- Changed for everyone: the secret and size scan runs on every push, before a signed
+  approval is considered. Findings are part of what is signed and are shown to the
+  approver. A scan that cannot run refuses the push. In owner mode a finding does too.
+- New exit code 23: a push was refused by the scan.
+- The scan leaves out every commit the destination already holds, also for a branch that
+  was pushed before. Merging the default branch no longer has its commits scanned again.
+- A push of a tag that names a file or a tree is refused, because it cannot be scanned.
+- `agentsitter status` says whether the repository is in owner mode.
+
 Fewer approvals for work that changes nothing.
 
 - A command line on which every command is known to only read is lane 1, whatever

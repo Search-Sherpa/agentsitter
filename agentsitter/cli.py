@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import auto, codes, config, consult, enforce, gate, hooks, lanes, report, runs, state
+from . import auto, codes, config, consult, enforce, gate, gitpolicy, hooks, lanes, report, runs, state
 
 
 def _fail(message, code):
@@ -262,13 +262,19 @@ def _autonomy_status(cfg, root):
     """The status lines for git.autonomous_feature_branch, with a warning when it cannot act."""
     settings = cfg["git"]
     if not settings["autonomous_feature_branch"]:
-        return ["autonomous feature-branch git: off (every commit and push is lane 3)"]
+        return ["autonomous feature-branch git: off (every commit and push is lane 3)",
+                "  owner mode: off for this repository (it needs git.autonomous_feature_branch)"]
     lines = ["autonomous feature-branch git: ON for commits and non-force pushes of feature branches",
              f"  protected branches: {', '.join(settings['protected_branches'])}",
              f"  allowed remotes: {', '.join(settings['allowed_remotes'])}; "
              f"largest file in a push: {settings['max_file_bytes']} bytes"]
-    what = {"pre-commit": "commits", "pre-push": "pushes"}
-    for name in hooks.AUTONOMOUS_HOOKS:
+    owner = gitpolicy.owner_mode(cfg, root)
+    lines.append("  owner mode: " + (
+        "ON for this repository: merging the remote default branch into a feature branch, and an independently "
+        "approved `gh pr merge`, need no signature; a push that fails the scan is refused" if owner
+        else "off for this repository (its main checkout is not in git.autonomous_repositories)"))
+    what = {"pre-commit": "commits", "pre-push": "pushes", "pre-merge-commit": "merges"}
+    for name in hooks.OWNER_HOOKS if owner else hooks.AUTONOMOUS_HOOKS:
         if not hooks.installed(root, name):
             lines.append(f"  WARNING: the {name} hook is not installed in this repository, so autonomous "
                          f"{what[name]} do not apply here. Run `agentsitter install-hooks`.")
@@ -285,6 +291,8 @@ def _autonomy_status(cfg, root):
     if unset:
         lines.append(f"  note: {', '.join(unset)}/HEAD is not set, so that remote's default branch is "
                      "protected only if it is listed above. List it, or run `git remote set-head <remote> -a`.")
+        if owner and len(unset) == len(settings["allowed_remotes"]):
+            lines.append("  WARNING: without it no merge is waived here and no pull request can be reviewed for merging.")
     return lines
 
 

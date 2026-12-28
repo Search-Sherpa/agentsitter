@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import codes
+from . import codes, prmerge
 from .config import FAMILIES
 
 ADVISORS_DIR = Path(__file__).resolve().parent / "advisors"
@@ -25,6 +25,9 @@ WRAPPERS = {"claude": "ask-claude.sh", "gemini": "ask-gemini.sh", "codex": "ask-
 VERDICT_RE = re.compile(r"^\W{0,4}verdict\b[*_\s]{0,3}[:\-][*_\s]{0,4}\S", re.MULTILINE | re.IGNORECASE)
 REPLY_FORMAT = 'Reply format: begin with one line "VERDICT: <your decision>", then at most 5 short bullets.'
 TIMED_OUT = 124
+# Some advisor wrappers hand the brief to their CLI as one argument, which the system limits.
+ARGUMENT_ADVISORS = ("claude", "grok")
+MAX_ARGUMENT_BYTES = 24000 if os.name == "nt" else 120000
 
 
 class ConsultError(Exception):
@@ -192,6 +195,14 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_
                            f"(per-decision cap {budget['per_decision']}); the approver must reset the budget",
                            codes.BUDGET_EXHAUSTED)
 
+    merging = decision.startswith(prmerge.PREFIX)
+    if merging:
+        limit = MAX_ARGUMENT_BYTES - len(REPLY_FORMAT) - 2 if advisor in ARGUMENT_ADVISORS else None
+        try:
+            brief = prmerge.review_brief(decision, brief, cwd, cfg, limit)
+        except prmerge.PrMergeError as exc:
+            raise ConsultError(str(exc), codes.USAGE) from None
+
     bash = find_bash(cfg, env)
     timeout = int(timeout or 600)
     # A directory of its own: a wrapper may let the advisor read the brief's directory,
@@ -215,6 +226,8 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_
         shutil.rmtree(brief_dir, ignore_errors=True)
 
     verdict = _verdict_line(output) if exit_code == 0 else ""
+    if merging and verdict != next((line.strip() for line in output.splitlines() if line.strip()), ""):
+        verdict = ""  # a verdict further down may be quoted from the diff
     if exit_code != 0:
         status = "failed"
     elif not verdict:

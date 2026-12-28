@@ -26,6 +26,7 @@ from pathlib import Path
 
 from . import config, consult as consult_mod, gate, gitscan, hooks, manifest as manifest_mod, procs, report, runs
 from . import state as state_mod
+from .consult import ARGUMENT_ADVISORS, MAX_ARGUMENT_BYTES
 from .display import clean_text
 from .gitpolicy import HEADS
 
@@ -35,9 +36,6 @@ STALE_LOCK_SECONDS = 10
 TAIL_BYTES = 6000
 FEEDBACK_CHARS = 12000
 NOTHING_LEFT = "the accepted work already holds the whole change of the blocked commit, so nothing is left to commit"
-# Some advisor wrappers hand the brief to their CLI as one argument, which the system limits.
-ARGUMENT_ADVISORS = ("claude", "grok")
-MAX_ARGUMENT_BYTES = 24000 if os.name == "nt" else 120000
 PATHSPEC_SETTINGS = ("GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS")  # git refuses them with literal
 TREE_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 VERDICT_RE = re.compile(r"[*_]{0,3}VERDICT:[*_ \t]{0,8}(CHANGES_REQUESTED|ESCALATE)\b")

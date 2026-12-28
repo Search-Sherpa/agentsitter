@@ -31,8 +31,13 @@ In scope:
 - an approval that works twice, works after it expires, or works for an
   action other than the one that was signed;
 - a way for the governed agent to sign or forge an approval;
-- an advisor wrapper that lets the advisor CLI write files or run commands.
+- an advisor wrapper that lets the advisor CLI write files or run commands;
+- in a repository listed in `git.autonomous_repositories`: a pull request merge that goes
+  through without an approving review of that exact commit, a push that goes through with
+  a scan finding, a merge into a protected branch, or a repository that is not listed
+  being treated as listed.
 
 Already documented and not a new report: the limits listed in that section of
 `README.md`, such as commands the classifier does not recognise, and an agent
-that runs without the harness hook.
+that runs without the harness hook. Agentsitter does not check CI before a pull request
+merge. Require the checks with branch protection on the server.

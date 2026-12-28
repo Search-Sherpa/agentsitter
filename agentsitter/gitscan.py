@@ -70,8 +70,10 @@ class Git:
 
 # ---- what is being published ------------------------------------------------------
 
-def destination_commits(git, url):
+def destination_commits(git, url, known=()):
     """Commits the push destination holds now, as far as this repository has them.
+
+    `known` are ids git itself read from the destination for this push.
 
     Asked of the destination itself (`git ls-remote` on the URL git is pushing to),
     because local remote-tracking refs can be stale, forged, or belong to another
@@ -80,7 +82,7 @@ def destination_commits(git, url):
     if not url:
         raise ScanError("git did not name the URL it is pushing to")
     out = git.run(["ls-remote", "--", url]).stdout.decode("ascii", "replace")
-    held = set()
+    held = set(known)
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) != 2 or not HEX_ID.match(parts[0]):
@@ -108,15 +110,15 @@ def destination_commits(git, url):
 def pushed_commits(git, local_sha, remote_sha, url):
     """Commits the push adds, oldest first.
 
-    An update of a branch the remote has is `<remote>..<local>` (git read the remote
-    commit from the destination itself). A new branch is everything not reachable
-    from a commit the destination already holds.
+    That is everything not reachable from a commit the destination already holds, on
+    any of its refs. So a branch that has merged the default branch is not scanned
+    again for what the default branch brought in.
     """
-    if is_zero(remote_sha):
-        stdin = "\n".join([local_sha] + ["^" + sha for sha in destination_commits(git, url)]) + "\n"
-    else:
-        stdin = f"{local_sha}\n^{remote_sha}\n"
-    return _listed_commits(git, stdin)
+    # `rev-list` passes over a tree or a blob in silence, so what is not a commit is an error here.
+    if git.run(["rev-parse", "-q", "--verify", local_sha + "^{commit}"], ok=(0, 1, 128)).returncode != 0:
+        raise ScanError(f"object {local_sha[:12]} is not a commit that can be read")
+    known = () if is_zero(remote_sha) else (remote_sha,)
+    return _listed_commits(git, "\n".join([local_sha] + ["^" + sha for sha in destination_commits(git, url, known)]) + "\n")
 
 
 def _listed_commits(git, stdin):

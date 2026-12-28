@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import config as config_mod
-from . import gitallow, reading
+from . import gitallow, gitpolicy, reading
 
 # A command word must not be glued to a path or another word on its left,
 # and a subcommand must not continue into a longer word on its right.
@@ -642,7 +642,8 @@ def classify(command, cwd, cfg, env=None):
             matches.append(Match("governance-state", 3, "self-protection", segment))
         if autonomous and not reads:
             # After a change of directory the repository is not known from cwd.
-            reason = gitallow.violation(segment, cfg, tuple if chdir_seen else lambda: repository_roots(cwd)) or gitallow.git_dir_write(segment)
+            known = (tuple, bool) if chdir_seen else (lambda: repository_roots(cwd), lambda: gitpolicy.owner_mode(cfg, cwd))
+            reason = gitallow.violation(segment, cfg, *known) or gitallow.git_dir_write(segment)
             if reason:
                 matches.append(Match("git-allowlist", 3, "git", segment, reason=reason))
         word, args, piped = _command_and_args(segment)
