@@ -430,7 +430,8 @@ Each entry is the absolute path of one main checkout. There is no wildcard. A li
 worktree counts as the checkout it belongs to, which git's common directory names,
 wherever the worktree is. Paths are compared as they resolve, and on Windows ignoring
 case and the kind of slash. If git cannot answer, or the repository is a submodule,
-is bare or keeps its git directory elsewhere, it is not in owner mode.
+is bare or keeps its git directory elsewhere, it is not in owner mode. Neither is a
+command that runs with `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE` set.
 `agentsitter status` says which holds. Every other repository keeps the rules above.
 
 What changes in owner mode:
@@ -460,7 +461,9 @@ What changes in owner mode:
   there is no fallback: a failed, timed out or rejecting review never unlocks the merge.
   The consult adds the real diff against the remote's default branch to the brief, up to
   `supervise.max_review_diff_bytes` (less for an advisor CLI that takes its prompt as an
-  argument), lists every changed file and names those not shown in full. Any other form
+  argument), lists every changed file and names those not shown in full. The reviewer may
+  read those in the checkout, so the consult is refused while tracked files differ from
+  `HEAD`. It is also refused when git gives no diff for a changed file. Any other form
   stays lane 3: `--admin`, `--delete-branch`, `--repo`, `--auto`, a URL, a branch name, a
   message option, a variable, or `GH_REPO` or `GH_HOST` in the environment.
 

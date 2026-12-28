@@ -46,12 +46,22 @@ def pinned_head(segment):
     return shas[0] if len(shas) == 1 and len(numbers) <= 1 and COMMIT.fullmatch(shas[0]) else None
 
 
-def local_head(cwd):
-    """The commit HEAD is at, or None."""
+def local_head(cwd, env=None):
+    """The commit HEAD is at in the repository at `cwd`, or None."""
+    if gitpolicy.redirected(env):
+        return None
     try:
-        return gitpolicy.text(gitscan.Git(cwd=cwd).run(["rev-parse", "--verify", "-q", "HEAD^{commit}"]).stdout)
+        return gitpolicy.text(gitscan.Git(cwd=cwd, env=env).run(["rev-parse", "--verify", "-q", "HEAD^{commit}"]).stdout)
     except gitscan.ScanError:
         return None
+
+
+def top_level(cwd, env=None):
+    """The top folder of the checkout. The paths of a diff are relative to it, wherever git is run."""
+    try:
+        return gitpolicy.text(gitscan.Git(cwd=cwd, env=env).run(["rev-parse", "--show-toplevel"]).stdout)
+    except gitscan.ScanError as exc:
+        raise PrMergeError(f"the top folder of the checkout is not known: {exc}") from None
 
 
 def approved(path, decision):
@@ -68,15 +78,19 @@ def approved(path, decision):
             and isinstance(verdict, str) and bool(RECEIPT_APPROVE_RE.fullmatch(verdict.strip())))
 
 
-def review_brief(decision, brief, cwd, cfg, max_bytes=None):
+def review_brief(decision, brief, cwd, cfg, max_bytes=None, env=None):
     """The builder's brief with the change itself. `max_bytes` bounds the whole text, when given."""
     sha = decision[len(PREFIX):]
     if not COMMIT.fullmatch(sha):
         raise PrMergeError(f"a {PREFIX} decision must name one full commit id")
-    if local_head(cwd) != sha:
+    if local_head(cwd, env) != sha:
         raise PrMergeError(f"{decision} is not about the current HEAD; check out the pull request's head commit")
-    git = gitscan.Git(cwd=cwd)
+    git = gitscan.Git(cwd=top_level(cwd, env), env=env)
     try:
+        # The reviewer may read files here, so they must be the ones of the commit. Untracked files may stay.
+        if git.run(["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"]).stdout.strip():
+            raise PrMergeError("tracked files differ from HEAD, so the reviewer could read something else than the "
+                               "commit; commit or restore them first")
         tracking = gitpolicy.Branches(git, cfg["git"]).tracking
         if not tracking:
             raise PrMergeError("no allowed remote has its default branch recorded here, so there is nothing to "
@@ -109,9 +123,12 @@ def review_brief(decision, brief, cwd, cfg, max_bytes=None):
             if limit <= 0:
                 cut.append(path)
                 continue
-            patch = _printable(git.run(["--literal-pathspecs", "diff-tree", "-p", "--text", "--full-index",
-                                        "--no-renames", "--no-ext-diff", "--no-textconv", base, sha, "--",
-                                        path.decode("utf-8", "surrogateescape")]).stdout)
+            patch = git.run(["--literal-pathspecs", "diff-tree", "-p", "--text", "--full-index", "--no-renames",
+                             "--no-ext-diff", "--no-textconv", base, sha, "--",
+                             path.decode("utf-8", "surrogateescape")]).stdout
+            if not patch:
+                raise PrMergeError(f"git gave no diff for {_name(path)}, which the commit changes")
+            patch = _printable(patch)
             if len(patch) > limit:
                 cut.append(path)
             parts.append(patch[:limit].decode("utf-8", "ignore"))

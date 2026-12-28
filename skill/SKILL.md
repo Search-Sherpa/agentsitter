@@ -84,7 +84,8 @@ If `agentsitter status` also says owner mode is ON for this repository:
 - Merge a pull request in two steps, each on a line of its own, with the pull request's
   head commit checked out and pushed:
   1. `agentsitter consult --decision pr-merge:<HEAD sha> --seat code --brief-file <file>`
-     with the full 40-digit commit id. The real diff is added for you.
+     with the full 40-digit commit id. The real diff is added for you. Commit or restore
+     every change to a tracked file first.
   2. After `VERDICT: APPROVE`: `gh pr merge <n> --merge --match-head-commit <HEAD sha>`.
      Never add `--delete-branch`, `--admin`, `--auto` or `--repo`.
 - If the reviewer asks for changes, fix them, commit, push, and consult on the new

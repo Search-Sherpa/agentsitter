@@ -41,6 +41,13 @@ Fixed in the development version, for every setting: up to and including 0.2.1, 
 between `gh pr` and `merge` (`gh pr -R o/r merge 1`), and the same in `gh release` and
 `gh workflow`, made a publishing command lane 1. Such a command is now lane 3.
 
+Known gaps, older than this version and still lane 1:
+
+- an option between `gh secret` or `gh variable` and its action (`gh secret -R o/r set X`);
+- `gh release new`, which is another name for `gh release create`;
+- `gh.exe`, with its suffix, behind a wrapper whose option takes a value
+  (`timeout 30s gh.exe repo delete o/r`).
+
 Already documented and not a new report: the limits listed in that section of
 `README.md`, such as commands the classifier does not recognise, and an agent
 that runs without the harness hook. Agentsitter does not check CI before a pull request

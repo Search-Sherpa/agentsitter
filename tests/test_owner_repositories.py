@@ -8,12 +8,12 @@ import io
 import json
 import os
 import unittest
-from pathlib import Path
+from unittest import mock
 
-from agentsitter import cli, codes, config, enforce, gate, gitpolicy, gitscan, lanes, state
+from agentsitter import cli, codes, config, enforce, gate, gitpolicy, gitscan, lanes, prmerge, state
 
 from . import helpers
-from .test_autonomous_git import BLOCK, Fixture, fake_github, fake_openai
+from .test_autonomous_git import BLOCK, ZERO, Fixture, fake_github, fake_openai
 
 
 # gh takes options in front of a subcommand. Each of these is the plain form in another order.
@@ -22,7 +22,14 @@ GH_OPTION_FIRST = ("gh pr -R o/r merge 1", "gh pr --repo o/r merge 1", "gh pr --
                    "gh release -R o/r create v1", "gh workflow --repo o/r run ci.yml", "gh repo -x delete o/r",
                    "gh --x api -X PUT repos/o/r/pulls/1/merge")
 GH_STILL_ROUTINE = ("gh pr -R o/r view 1", "gh pr --repo o/r list --search merge", "gh pr view merge", "gh release -R o/r list",
-                    "gh workflow -R o/r view run", "gh -R o/r pr checks 1")
+                    "gh workflow -R o/r view run", "gh -R o/r pr checks 1",
+                    # An option with `=` has its value, so what follows is the subcommand.
+                    "gh pr --repo=o/r list --search merge", "gh pr --repo=o/r view --json mergeable",
+                    "gh release --repo=o/r view v1 --json createdAt", "gh workflow --repo=o/r view run",
+                    "gh pr -R=o/r list --search merge", "gh pr view 1 --json mergeable",
+                    # A longer word is not the action it starts with.
+                    "gh pr --web view --json mergeable", "gh release --web view --json createdAt",
+                    "gh repo --web view --json deletedAt", "gh workflow --yaml view runner.yml")
 
 
 def gh_problems(cfg, cwd, pin=""):
@@ -38,10 +45,22 @@ class OwnerConfigTest(unittest.TestCase):
         self.assertEqual(len(config.validate(good)["git"]["autonomous_repositories"]), 1)
         for value in (None, "x", {}, True, [""], [" "], [None], [7], ["relative/app"], ["~/app"], ["*"], ["."],
                       [os.path.join(here, "work", "*")], [os.path.join(here, "work") + " "],
-                      [os.path.join(here, "a\nb")]):
+                      [os.path.join(here, "a\nb")], [os.path.join(here, "work", "app?")]):
             with self.subTest(value=value):
                 with self.assertRaises(config.ConfigError):
                     config.validate(config.merge(config.defaults(), {"git": {"autonomous_repositories": value}}))
+
+
+    @unittest.skipUnless(os.name == "nt", "only Windows has paths that depend on the current drive")
+    def test_a_rooted_path_without_a_drive_is_rejected(self):
+        for value in ("/work/app", "\\work\\app"):
+            cfg = config.merge(config.defaults(), {"git": {"autonomous_repositories": [value]}})
+            with self.subTest(value=value):
+                with self.assertRaises(config.ConfigError):
+                    config.validate(cfg)
+                with mock.patch.object(config.os.path, "isabs", return_value=True):  # as Python before 3.13 says
+                    with self.assertRaises(config.ConfigError):
+                        config.validate(cfg)
 
 
 class OwnerFixture(Fixture):
@@ -96,6 +115,47 @@ class OwnerModeTest(OwnerFixture):
         self.assertFalse(gitpolicy.owner_mode(cfg, linked))
         off = config.merge(self.cfg, {"git": {"autonomous_feature_branch": False}})
         self.assertFalse(gitpolicy.owner_mode(off, self.repo))
+
+    def listing(self, *folders):
+        return config.merge(self.cfg, {"git": {"autonomous_repositories": [str(folder) for folder in folders]}})
+
+    def test_a_git_directory_that_is_not_the_checkouts_own_folder_is_not_owner_mode(self):
+        # In each case the folder that holds the git directory is listed too.
+        self.assertFalse(gitpolicy.owner_mode(self.listing(self.tmp, self.remote), self.remote), "a bare repository")
+        self.plain("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(self.remote), "sub")
+        listed = self.listing(self.repo, self.repo / "sub", self.repo / ".git" / "modules")
+        self.assertTrue(gitpolicy.owner_mode(listed, self.repo), "control")
+        self.assertFalse(gitpolicy.owner_mode(listed, self.repo / "sub"), "a submodule")
+        apart, store = self.tmp / "apart", self.tmp / "store"
+        store.mkdir()
+        helpers.git(self.tmp, "init", "-q", f"--separate-git-dir={store / 'data'}", str(apart))
+        self.assertFalse(gitpolicy.owner_mode(self.listing(apart, store), apart), "a git directory kept elsewhere")
+
+    def test_an_environment_that_points_git_elsewhere_is_not_owner_mode(self):
+        other = helpers.make_repo(self.tmp / "other")
+        git_dir = str(self.repo / ".git")
+        for name, value in (("GIT_COMMON_DIR", git_dir), ("GIT_DIR", git_dir), ("GIT_WORK_TREE", str(self.repo))):
+            for place in (other, self.repo):
+                with self.subTest(name=name, place=place.name):
+                    env = {**self.env, name: value}
+                    self.assertFalse(gitpolicy.owner_mode(self.cfg, place, env))
+                    self.assertIsNone(prmerge.local_head(place, env))
+        # Our hook runs without a place to judge. There GIT_DIR is git's own, GIT_COMMON_DIR never is.
+        with mock.patch.dict(os.environ, {"GIT_COMMON_DIR": git_dir}):
+            with mock.patch.object(gitscan.Git, "run", side_effect=AssertionError("git must not be asked")):
+                self.assertFalse(gitpolicy.owner_mode(self.cfg))
+        self.on_feature()
+        outcome = enforce.check_command("git merge origin/main", str(self.repo), self.cfg,
+                                        {**self.env, "GIT_WORK_TREE": str(other)}, self.state)
+        self.assertEqual(outcome.code, codes.APPROVAL_REQUIRED)
+        self.assertTrue(gitpolicy.owner_mode(self.cfg, self.repo, self.env), "control")
+
+    def test_a_git_directory_that_only_claims_the_listed_one_is_not_owner_mode(self):
+        other = helpers.make_repo(self.tmp / "other")
+        (other / ".git" / "commondir").write_text((self.repo / ".git").as_posix() + "\n", encoding="utf-8")
+        named = helpers.git(other, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+        self.assertEqual(os.path.realpath(named), os.path.realpath(self.repo / ".git"), "git believes it")
+        self.assertFalse(gitpolicy.owner_mode(self.cfg, other))
 
     @unittest.skipUnless(os.name == "nt", "Windows compares paths without case and takes both slashes")
     def test_case_and_slashes_do_not_matter_on_windows(self):
@@ -152,6 +212,36 @@ class MergeTest(OwnerFixture):
         both = helpers.git(self.repo, "merge", "-q", "--no-edit", "origin/main", "other", env=env, check=False)
         self.assertNotEqual(both.returncode, 0)
         self.assertEqual(self.head(), before)
+
+    def test_merge_heads_that_are_missing_or_malformed_are_refused(self):
+        self.on_feature()
+        good = "GITHEAD_" + self.plain("rev-parse", "origin/main").stdout.strip()
+        merge_head = self.repo / ".git" / "MERGE_HEAD"
+        clean = {name: value for name, value in os.environ.items() if not name.startswith("GITHEAD_")}
+        here = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            for hook, names, recorded, words in (
+                    ("pre-merge-commit", [], None, "did not name"),
+                    ("pre-merge-commit", ["GITHEAD_"], None, "cannot be read"),
+                    ("pre-merge-commit", ["GITHEAD_nothex"], None, "cannot be read"),
+                    ("pre-merge-commit", [good, "GITHEAD_" + "1" * 39], None, "cannot be read"),
+                    ("pre-merge-commit", [good, "GITHEAD_" + "1" * 40], None, "merge-base failed"),
+                    ("pre-merge-commit", [good], "", "MERGE_HEAD is empty"),
+                    ("pre-merge-commit", [good], "garbage\n", "cannot be read"),
+                    ("pre-commit", [], "", "MERGE_HEAD is empty"), ("pre-commit", [], "garbage\n", "cannot be read")):
+                with self.subTest(hook=hook, names=names, recorded=recorded):
+                    if recorded is not None:
+                        merge_head.write_text(recorded, encoding="ascii")
+                    with mock.patch.dict(os.environ, {**clean, **{name: "x" for name in names}}, clear=True):
+                        allowed, reason = gitpolicy.decide(hook, [], "", self.cfg)
+                    merge_head.unlink(missing_ok=True)
+                    self.assertFalse(allowed, reason)
+                    self.assertIn(words, reason)
+            with mock.patch.dict(os.environ, {**clean, good: "x"}, clear=True):
+                self.assertTrue(gitpolicy.decide("pre-merge-commit", [], "", self.cfg)[0], "control")
+        finally:
+            os.chdir(here)
 
     def test_a_merge_commit_on_a_protected_branch_needs_a_signature(self):
         self.advance_main()
@@ -230,7 +320,7 @@ class PushTest(OwnerFixture):
         self.assertEqual(self.remote_ref(ref), before)
         self.assertEqual(self.requests("git-push"), [], "a refused push must not open an approval request")
         last = self.audit()[-1]
-        self.assertEqual((last["git_hook"], last["status"]), ("pre-push", "push-refused"))
+        self.assertEqual((last["git_hook"], last["status"], last["code"]), ("pre-push", "push-refused", codes.PUSH_REFUSED))
         self.assertIn(words, last["reason"])
 
     def test_a_secret_added_in_a_conflict_resolution_stops_the_push(self):
@@ -245,6 +335,17 @@ class PushTest(OwnerFixture):
         done = self.git("commit", "-q", "-m", "resolve")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertRefused(self.git("push", "-q", "origin", "feat"), "OpenAI API key", before=pushed)
+
+    def test_the_hook_itself_exits_23_on_a_refusal(self):
+        self.on_feature()
+        self.assertEqual(self.commit("s.txt", "token: " + fake_github() + "\n").returncode, 0)
+        line = f"refs/heads/feat {self.head()} refs/heads/feat {ZERO}\n"
+        self.assertEqual(codes.PUSH_REFUSED, 23)
+        done = self.cli("hook", "git", "pre-push", "origin", str(self.remote), stdin=line)
+        self.assertEqual(done.returncode, 23, done.stderr)
+        unasked = self.cli("hook", "git", "pre-push", "origin", str(self.tmp / "nowhere.git"), stdin=line)
+        self.assertEqual(unasked.returncode, 23, unasked.stderr)
+        self.assertIn("could not run", unasked.stderr)
 
     def test_an_approval_cannot_carry_a_finding_through(self):
         self.on_feature()
@@ -429,8 +530,78 @@ class PrMergeTest(OwnerFixture):
             self.assertIn(words, prompt)
         self.assertNotIn("NOT shown in full", prompt)
 
+    def test_a_consult_from_a_subfolder_reviews_the_same_change(self):
+        self.feature()
+        self.assertEqual(self.commit("src/app.py", "print('the real change')\n").returncode, 0)
+        self.assertEqual(self.commit("top.txt", "at the top\n").returncode, 0)
+        seen = self.tmp / "prompt.log"
+        brief = self.repo / "brief.md"  # not tracked, which is fine
+        brief.write_text("trivial", encoding="utf-8")
+        env = dict(self.env, STUB_MODE="approve", AGENTSITTER_HOST_FAMILY="codex", STUB_ARGS_LOG=str(seen))
+        done = helpers.cli(["consult", "--decision", f"pr-merge:{self.head()}", "--seat", "code",
+                            "--brief-file", str(brief)], env, self.repo / "src")
+        self.assertEqual(done.returncode, codes.OK, done.stderr)
+        prompt = seen.read_text(encoding="utf-8")
+        self.assertIn("+print('the real change')", prompt)
+        self.assertIn("+at the top", prompt)
+        # The advisor is started at the top as well, where the paths in the brief are right.
+        folder = prompt.split("--cwd\n", 1)[1].splitlines()[0]
+        self.assertEqual(os.path.realpath(folder), os.path.realpath(self.repo))
+
+    def refused(self, words, cfg=None, max_bytes=None):
+        with self.assertRaisesRegex(prmerge.PrMergeError, words):
+            prmerge.review_brief("pr-merge:" + self.head(), "x", self.repo, cfg or self.cfg, max_bytes)
+
+    def test_tracked_files_that_differ_from_the_commit_stop_the_review(self):
+        self.on_feature()
+        (self.repo / "a.txt").write_text("edited\n", encoding="utf-8")
+        self.refused("tracked files differ")
+        self.assertEqual(self.consult("approve").returncode, codes.USAGE)
+        self.plain("add", "a.txt")
+        self.refused("tracked files differ")
+        self.plain("reset", "-q", "--hard")
+        (self.repo / "brief.md").write_text("untracked\n", encoding="utf-8")
+        self.assertIn("+x\n", prmerge.review_brief("pr-merge:" + self.head(), "x", self.repo, self.cfg))
+
+    def test_a_change_that_cannot_be_shown_is_not_reviewed(self):
+        self.refused("changes nothing")
+        self.on_feature()
+        self.refused("no room for the diff", max_bytes=500)
+        real = gitscan.Git.run
+
+        def silent(git, args, *more, **named):
+            done = real(git, args, *more, **named)
+            return mock.Mock(stdout=b"", returncode=0) if "-p" in args else done
+
+        with mock.patch.object(gitscan.Git, "run", silent):
+            self.refused("no diff for")
+        with mock.patch.object(prmerge, "top_level", return_value=str(self.tmp)):
+            self.refused("could not be read")
+        with self.assertRaisesRegex(prmerge.PrMergeError, "top folder"):
+            prmerge.top_level(self.tmp)
+        self.plain("symbolic-ref", "-d", "refs/remotes/origin/HEAD")
+        self.refused("no allowed remote")
+        self.plain("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.plain("checkout", "-q", "--orphan", "fresh")
+        self.assertEqual(self.git("commit", "-q", "-m", "root").returncode, 0)
+        self.refused("could not be read")
+
+    def test_a_used_up_window_blocks_a_commit_that_was_never_reviewed(self):
+        self.on_feature()
+        self.state.append("consults", {"decision": "something else", "status": "verdict"})
+        cfg = config.merge(self.cfg, {"budget": {"per_window": 1}})
+        outcome = enforce.check_command(self.pr_merge(), str(self.repo), cfg, self.env, self.state)
+        self.assertEqual(outcome.code, codes.BUDGET_EXHAUSTED)
+
+    def test_the_names_and_wrappers_a_pinned_merge_may_have(self):
+        sha = "a1" * 20
+        rest = f"pr merge 1 --merge --match-head-commit {sha}"
+        for start in ("gh ", "gh.exe ", "rtk gh ", "time gh "):
+            self.assertEqual(prmerge.pinned_head(start + rest), sha, start)
+        for start in ("env gh ", "rtk time gh ", "./gh ", "sudo gh ", "GH "):
+            self.assertIsNone(prmerge.pinned_head(start + rest), start)
+
     def test_a_diff_that_is_too_long_names_what_it_leaves_out(self):
-        from agentsitter import prmerge
         self.feature()
         self.assertEqual(self.commit("a.txt", "a\n").returncode, 0)
         self.assertEqual(self.commit("b.txt", "b" * 6000 + "\n").returncode, 0)

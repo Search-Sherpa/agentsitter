@@ -235,12 +235,12 @@ def _git_hook_covers(match, command, cwd, chdir, strict=False):
     return hooks.installed(lanes.project_root(cwd), match.git_hook)
 
 
-def _merge_left_to_hooks(match, command, cwd, chdir, cfg):
+def _merge_left_to_hooks(match, command, cwd, chdir, cfg, env):
     """True when a `git merge` in owner mode can be left to our hooks.
 
     git runs no hook on a fast-forward, so the branch it would move is judged here, and
     nothing on the line may move HEAD to another branch first."""
-    if match.rule_id != "git-merge" or not gitpolicy.owner_mode(cfg, cwd):
+    if match.rule_id != "git-merge" or not gitpolicy.owner_mode(cfg, cwd, env):
         return False
     for segment in lanes.split_segments(lanes.strip_heredocs(command)):
         words = _git_words(segment)
@@ -251,7 +251,7 @@ def _merge_left_to_hooks(match, command, cwd, chdir, cfg):
     if gitallow.merge_problem(words[2:]) or not hooks.installed(lanes.project_root(cwd), "pre-commit"):
         return False
     try:
-        if gitpolicy.current_branch_problem(gitscan.Git(cwd=cwd), cfg["git"]):
+        if gitpolicy.current_branch_problem(gitscan.Git(cwd=cwd, env=env), cfg["git"]):
             return False
     except gitscan.ScanError:
         return False
@@ -260,13 +260,14 @@ def _merge_left_to_hooks(match, command, cwd, chdir, cfg):
 
 def _pr_merge_head(match, command, cwd, cfg, env):
     """The commit a `gh pr merge` in owner mode is pinned to, or None when it stays lane 3."""
-    if match.rule_id != "gh-publish" or command.strip() != match.segment or not gitpolicy.owner_mode(cfg, cwd):
+    if (match.rule_id != "gh-publish" or command.strip() != match.segment
+            or not gitpolicy.owner_mode(cfg, cwd, env)):
         return None
     # These point gh at another repository, and a supervised builder never merges.
     if any(env.get(name) for name in ("GH_REPO", "GH_HOST", "AGENTSITTER_SUPERVISE_RUN")):
         return None
     sha = prmerge.pinned_head(match.segment)
-    return sha if sha and sha == prmerge.local_head(cwd) else None
+    return sha if sha and sha == prmerge.local_head(cwd, env) else None
 
 
 def _pr_merge_outcome(state, cfg, sha, lane, what):
@@ -296,7 +297,7 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
         if match.lane == 3 and match.git_hook and _git_hook_covers(match, command, cwd, chdir, cfg["git"]["autonomous_feature_branch"]):
             deferred_to_git = True
             continue
-        if _merge_left_to_hooks(match, command, cwd, chdir, cfg):
+        if _merge_left_to_hooks(match, command, cwd, chdir, cfg, env):
             deferred_to_git = merging = True
             continue
         found = _pr_merge_head(match, command, cwd, cfg, env)

@@ -199,7 +199,8 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_
     if merging:
         limit = MAX_ARGUMENT_BYTES - len(REPLY_FORMAT) - 2 if advisor in ARGUMENT_ADVISORS else None
         try:
-            brief = prmerge.review_brief(decision, brief, cwd, cfg, limit)
+            brief = prmerge.review_brief(decision, brief, cwd, cfg, limit, env)
+            cwd = prmerge.top_level(cwd, env)  # the brief names files from there
         except prmerge.PrMergeError as exc:
             raise ConsultError(str(exc), codes.USAGE) from None
 

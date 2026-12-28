@@ -56,17 +56,35 @@ class Branches:
         return folded in self.defaults or any(fnmatch.fnmatchcase(folded, p) for p in self.patterns)
 
 
-def owner_mode(cfg, cwd=None):
+# Set in the environment, these make git act on another repository than the one it is run in.
+REDIRECTS = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+
+
+def redirected(env=None):
+    """True when the environment of a command points git at a repository of its own choice."""
+    return any(name in (os.environ if env is None else env) for name in REDIRECTS)
+
+
+def owner_mode(cfg, cwd=None, env=None):
     """True when the repository at `cwd` is one the owner listed. Every doubt is False.
 
     A linked worktree counts as its main checkout, which git's common directory names. The
-    worktree's own path proves nothing.
+    worktree's own path proves nothing, and neither does a git directory that only claims
+    that common directory: it must be the common directory or lie in its `worktrees`.
+
+    With `cwd` a command that is still to run is judged, in the environment `env`. Without
+    it one of our git hooks asks. There git itself has set GIT_DIR, but never GIT_COMMON_DIR.
     """
     settings = cfg.get("git", {})
     if not settings.get("autonomous_feature_branch") or not settings.get("autonomous_repositories"):
         return False
+    if redirected(env) if cwd is not None else "GIT_COMMON_DIR" in os.environ:
+        return False
     try:
-        common = text(gitscan.Git(cwd=cwd).run(["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout)
+        common, own = text(gitscan.Git(cwd=cwd, env=env).run(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"]).stdout).splitlines()
+        if _real(own) != _real(common) and os.path.split(os.path.dirname(_real(own))) != (_real(common), "worktrees"):
+            return False
         folder, name = os.path.split(os.path.normpath(common))
         if name.casefold() != ".git" or not os.path.isabs(common) or not os.path.isdir(common):
             return False  # a bare repository, a submodule, or a git directory kept elsewhere
