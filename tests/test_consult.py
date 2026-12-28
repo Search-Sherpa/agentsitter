@@ -273,10 +273,10 @@ class ConsultCommandTest(Base):
         st = self.ledger({**env, "AGENTSITTER_STATE_DIR": str(self.tmp / "old")}, {"decision": "a", "at": 1})
         self.assertEqual(enforce.consult_outcome(st, cfg, "b", "code", 2, "it").code, codes.CONSULT_REQUIRED)
 
-    def test_window_seconds_is_a_positive_whole_number_or_null(self):
-        for value in (None, 1, 86400):
+    def test_window_seconds_is_a_whole_number_of_at_most_a_year_or_null(self):
+        for value in (None, 1, 86400, 31536000):
             config.validate(config.merge(config.defaults(), {"budget": {"window_seconds": value}}))
-        for value in (0, -1, True, False, 1.5, "86400", [], {}):
+        for value in (0, -1, True, False, 1.5, "86400", [], {}, 31536001, 10 ** 400):
             with self.subTest(value=value):
                 with self.assertRaises(config.ConfigError):
                     config.validate(config.merge(config.defaults(), {"budget": {"window_seconds": value}}))

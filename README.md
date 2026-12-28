@@ -758,7 +758,7 @@ working tree all day. Unknown top-level keys are an error.
 | `family_markers` | `{"CLAUDECODE": "claude", "GEMINI_CLI": "gemini"}` | Environment variables that identify the running family. A declared family that contradicts a marker fails closed. |
 | `budget.per_decision` | `2` | Consult attempts allowed per decision, until the approver resets the budget. |
 | `budget.per_window` | `6` | Consults allowed until the approver resets the budget, or within `budget.window_seconds`. |
-| `budget.window_seconds` | `null` | With a positive whole number the window rolls: a consult counts against `budget.per_window` only for that many seconds (`86400` is one day). Attempts at one decision do not roll, so a rejected question is not put again until the answer changes. |
+| `budget.window_seconds` | `null` | With a whole number from 1 to 31536000 (a year) the window rolls: a consult counts against `budget.per_window` only for that many seconds (`86400` is one day). Attempts at one decision do not roll, so a rejected question is not put again until the answer changes. |
 | `advisors.<family>.model` | `null` | Model passed to that advisor's CLI. `null` uses the CLI's default, except that the Gemini wrapper requires a `gemini-*` model. |
 | `advisors.<family>.timeout` | 180, 360, 600, 900 | Seconds for claude, gemini, codex and grok. |
 | `seats.<builder>.<seat>.advisor` | see `config.py` | Which family answers each seat for each builder. Routing a builder to its own family is an error. |

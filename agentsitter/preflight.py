@@ -50,7 +50,7 @@ def resolve_base(root, name):
 
 def check_repository(root, cfg, env):
     """What holds for the whole repository. Checked at launch and again on every resume."""
-    placed = [name for name in gitpolicy.REDIRECTS if env.get(name)]
+    placed = [name for name in gitpolicy.REDIRECTS if name in env]
     if placed:
         raise RunError(f"{', '.join(placed)} is set, so git would not act on this repository")
     if not cfg["git"]["autonomous_feature_branch"]:

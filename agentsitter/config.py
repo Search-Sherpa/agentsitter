@@ -282,6 +282,7 @@ SUPERVISE_INTS = {
 }
 MAX_RUN_HOURS = 24
 PROMPT_MODES = ("stdin", "file_arg")
+MAX_WINDOW_SECONDS = 365 * 86400
 
 
 def check_supervise_int(key, value):
@@ -354,8 +355,8 @@ def validate(cfg):
         if not isinstance(cfg["budget"].get(key), int) or cfg["budget"][key] < 1:
             raise ConfigError(f"budget.{key} must be a positive integer")
     seconds = cfg["budget"].get("window_seconds")
-    if seconds is not None and (type(seconds) is not int or seconds < 1):
-        raise ConfigError("budget.window_seconds must be a positive integer or null")
+    if seconds is not None and (type(seconds) is not int or not 1 <= seconds <= MAX_WINDOW_SECONDS):
+        raise ConfigError(f"budget.window_seconds must be null or an integer between 1 and {MAX_WINDOW_SECONDS}")
     if not isinstance(cfg["approval"].get("ttl_seconds"), int) or cfg["approval"]["ttl_seconds"] < 1:
         raise ConfigError("approval.ttl_seconds must be a positive integer")
     for builder, seats in cfg["seats"].items():
