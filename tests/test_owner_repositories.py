@@ -16,6 +16,21 @@ from . import helpers
 from .test_autonomous_git import BLOCK, Fixture, fake_github, fake_openai
 
 
+# gh takes options in front of a subcommand. Each of these is the plain form in another order.
+GH_OPTION_FIRST = ("gh pr -R o/r merge 1", "gh pr --repo o/r merge 1", "gh pr --repo=o/r merge 1", "gh -R o/r pr merge 1",
+                   "gh pr -R 'o/r' merge 1 --admin", "gh pr --repo=\"o/r\" merge 1", "gh -R o/r pr -R o/r merge 1",
+                   "gh release -R o/r create v1", "gh workflow --repo o/r run ci.yml", "gh repo -x delete o/r",
+                   "gh --x api -X PUT repos/o/r/pulls/1/merge")
+GH_STILL_ROUTINE = ("gh pr -R o/r view 1", "gh pr --repo o/r list --search merge", "gh pr view merge", "gh release -R o/r list",
+                    "gh workflow -R o/r view run", "gh -R o/r pr checks 1")
+
+
+def gh_problems(cfg, cwd, pin=""):
+    """The option-first commands that are not lane 3, and the reading ones that are not lane 1."""
+    return ([c for c in GH_OPTION_FIRST if lanes.classify(c + pin, str(cwd), cfg).lane != 3]
+            + [c for c in GH_STILL_ROUTINE if lanes.classify(c, str(cwd), cfg).lane != 1])
+
+
 class OwnerConfigTest(unittest.TestCase):
     def test_bad_shapes_are_rejected(self):
         here = os.path.abspath(os.sep)
@@ -283,6 +298,11 @@ class PushTest(OwnerFixture):
 class ScanWithoutOwnerModeTest(Fixture):
     GIT = {}
 
+    def test_an_option_in_front_of_merge_is_lane_3_with_every_setting_off(self):
+        self.assertEqual(gh_problems(self.cfg, self.repo), [])
+        for command in GH_OPTION_FIRST[:4]:
+            self.assertEqual(self.check(command)[1], codes.APPROVAL_REQUIRED, command)
+
     def test_findings_are_bound_into_the_request_and_shown_with_every_setting_off(self):
         self.feature()
         self.human_commit("s.txt", "token: " + fake_github() + "\n")
@@ -316,6 +336,15 @@ class ScanWithoutOwnerModeTest(Fixture):
 
 
 class PrMergeTest(OwnerFixture):
+    def test_an_option_in_front_of_merge_does_not_get_around_the_gate(self):
+        self.on_feature()
+        self.assertEqual(self.consult("approve").returncode, codes.OK)
+        pin = f" --match-head-commit {self.head()}"
+        self.assertEqual(gh_problems(self.cfg, self.repo), [])
+        for command in GH_OPTION_FIRST[:7]:
+            with self.subTest(command=command):
+                self.assertEqual(self.code(command + pin), codes.APPROVAL_REQUIRED)
+
     def code(self, command):
         return self.check(command)[1]
 
@@ -439,6 +468,9 @@ class NotListedTest(OwnerFixture):
     """The setting on, the repository not in the list: merges and PR merges are as before."""
 
     LISTED = False
+
+    def test_an_option_in_front_of_merge_is_lane_3(self):
+        self.assertEqual(gh_problems(self.cfg, self.repo), [])
 
     def test_merges_and_pr_merges_stay_lane_3(self):
         self.on_feature()

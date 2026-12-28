@@ -37,6 +37,10 @@ In scope:
   a scan finding, a merge into a protected branch, or a repository that is not listed
   being treated as listed.
 
+Fixed in the development version, for every setting: up to and including 0.2.1, an option
+between `gh pr` and `merge` (`gh pr -R o/r merge 1`), and the same in `gh release` and
+`gh workflow`, made a publishing command lane 1. Such a command is now lane 3.
+
 Already documented and not a new report: the limits listed in that section of
 `README.md`, such as commands the classifier does not recognise, and an agent
 that runs without the harness hook. Agentsitter does not check CI before a pull request

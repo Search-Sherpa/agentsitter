@@ -20,6 +20,9 @@ Owner mode for repositories you list.
 - Changed for everyone: the secret and size scan runs on every push, before a signed
   approval is considered. Findings are part of what is signed and are shown to the
   approver. A scan that cannot run refuses the push. In owner mode a finding does too.
+- Changed for everyone: an option in front of the subcommand no longer hides a `gh`
+  publishing command. `gh pr -R o/r merge 1`, `gh release -R o/r create v1` and
+  `gh workflow -R o/r run ci.yml` were lane 1 and are now lane 3, like the plain forms.
 - New exit code 23: a push was refused by the scan.
 - The scan leaves out every commit the destination already holds, also for a branch that
   was pushed before. Merging the default branch no longer has its commits scanned again.

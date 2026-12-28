@@ -31,6 +31,8 @@ VALUE = r"(?:\"[^\"]*\"|'[^']*'|\\.|[^\s\"'\\])+"
 GIT = (B + r"git(?:\.exe)?(?:\s+(?:-[cC]\s*" + VALUE
        + r"|--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix|attr-source)(?:=|\s+)" + VALUE
        + r"|--[\w-]+(?:=\S+)?|-\w+))*\s+")
+# Options, each with or without a value: gh takes them in front of a subcommand as well.
+GH_OPTIONS = r"(?:-" + VALUE + r"\s+(?:(?!-)" + VALUE + r"\s+)?)*"
 URL = re.compile(r"https?://[^\s'\"<>|;&)]+", re.IGNORECASE)
 LOCAL_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:[/?#]|$)", re.IGNORECASE)
 WRITE_VERB = r"['\"]?(?:POST|PUT|PATCH|DELETE)"
@@ -65,7 +67,9 @@ BUILTIN_RULES = [
     {"id": "git-discard", "lane": 3, "category": "deletion",
      "pattern": GIT + r"(?:clean\b.*\s(?:-[a-zA-Z]*f|--force)|rm\b.*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?:\s|$)|branch\b.*\s-D\b|stash\s+(?:drop|clear)\b)"},
     {"id": "gh-publish", "lane": 3, "category": "git",
-     "pattern": B + r"gh\s+(?:pr\s+merge|release\s+(?:create|upload|delete|edit)|repo\s+(?:delete|rename|archive)|workflow\s+run|api\b.*(?:(?:-X|--method)[\s=]*" + WRITE_VERB + r"|\s(?:-[fF]\S*|--(?:field|raw-field|input)\b)))"},
+     "pattern": B + r"gh\s+" + GH_OPTIONS + r"(?:pr\s+" + GH_OPTIONS + r"merge|release\s+" + GH_OPTIONS
+                + r"(?:create|upload|delete|edit)|repo\s+" + GH_OPTIONS + r"(?:delete|rename|archive)|workflow\s+"
+                + GH_OPTIONS + r"run|api\b.*(?:(?:-X|--method)[\s=]*" + WRITE_VERB + r"|\s(?:-[fF]\S*|--(?:field|raw-field|input)\b)))"},
     # ---- lane 3: deploy and publish -------------------------------------------
     {"id": "package-publish", "lane": 3, "category": "deploy",
      "pattern": B + r"(?:(?:npm|pnpm|yarn|bun)\s+(?:--?[\w-]+(?:=\S+)?\s+)*(?:npm\s+)?publish|twine\s+upload|poetry\s+publish|uv\s+publish|flit\s+publish|hatch\s+publish|cargo\s+publish|gem\s+push|dotnet\s+nuget\s+push|mvn\s+deploy)" + E},
