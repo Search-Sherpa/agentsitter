@@ -298,6 +298,13 @@ class ConsultCommandTest(Base):
                 self.assertEqual(self.started_in(cwd=sub, family=family, advisor=advisor), os.path.realpath(top))
         self.assertEqual(self.started_in("--cwd", "repo/a", cwd=self.work), os.path.realpath(top), "a relative --cwd")
 
+    def test_a_folder_that_does_not_exist_is_refused_before_anything_runs(self):
+        done = self.consult(self.env(), "d1", "code", "--cwd", str(self.work / "missing"))
+        self.assertEqual(done.returncode, codes.USAGE, done.stderr)
+        self.assertIn("--cwd is not a directory", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(self.stub_calls(), [])
+
     def test_outside_a_repository_an_advisor_starts_in_the_folder_that_is_named(self):
         named = self.work / "plain"
         named.mkdir()

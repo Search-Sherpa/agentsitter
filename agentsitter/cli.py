@@ -63,7 +63,7 @@ def cmd_consult(args):
         brief = Path(args.brief_file).read_text(encoding="utf-8")
     except OSError as exc:
         return _fail(f"cannot read brief file: {exc}", codes.USAGE)
-    st = state.for_project(lanes.project_root(cwd), os.environ)
+    st = _state(args.cwd)
     result = consult.consult(st, cfg, os.environ, args.decision, args.seat, brief, cwd, advisor=args.advisor)
     if result.output:
         sys.stdout.write(result.output if result.output.endswith("\n") else result.output + "\n")
