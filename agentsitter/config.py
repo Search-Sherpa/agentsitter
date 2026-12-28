@@ -98,6 +98,10 @@ DEFAULTS = {
         "protected_branches": ["main", "master"],
         "allowed_remotes": ["origin"],
         "max_file_bytes": 5242880,
+        # Main checkouts (absolute paths) in which the owner also waives the signature for
+        # merging the remote default branch into a feature branch and for an independently
+        # approved `gh pr merge`. Acts only while autonomous_feature_branch is on.
+        "autonomous_repositories": [],
     },
     # Opt-in autonomous continuation loop (off until `agentsitter auto on`).
     "auto": {
@@ -218,6 +222,16 @@ def validate_git(section):
     for name in section["protected_branches"]:
         if any(ord(char) < 32 or char in " ~^:\\" for char in name):
             raise ConfigError(f"git.protected_branches entry {name!r} is not a branch name or pattern")
+    folders = section["autonomous_repositories"]
+    if not isinstance(folders, list):
+        raise ConfigError("git.autonomous_repositories must be a list of absolute folder paths")
+    for folder in folders:
+        if not isinstance(folder, str) or not folder.strip() or folder != folder.strip():
+            raise ConfigError(f"git.autonomous_repositories holds an empty or badly spaced entry: {folder!r}")
+        # On Windows a path without a drive depends on the current one, so it is not absolute.
+        if (not os.path.isabs(folder) or (os.name == "nt" and not os.path.splitdrive(folder)[0])
+                or any(ord(char) < 32 or char in "*?" for char in folder)):
+            raise ConfigError(f"git.autonomous_repositories entry {folder!r} is not one absolute folder path")
 
 
 def _check_auto_int(section, key, minimum, maximum):

@@ -83,7 +83,8 @@ class GitConfigTest(unittest.TestCase):
     def test_the_defaults_are_off_and_conservative(self):
         section = config.validate(config.defaults())["git"]
         self.assertEqual(section, {"autonomous_feature_branch": False, "protected_branches": ["main", "master"],
-                                   "allowed_remotes": ["origin"], "max_file_bytes": 5242880})
+                                   "allowed_remotes": ["origin"], "max_file_bytes": 5242880,
+                                   "autonomous_repositories": []})
 
     def test_a_valid_override_is_accepted(self):
         section = config.validate(self.merged({
@@ -152,8 +153,9 @@ class ScannerTest(unittest.TestCase):
                       gitscan.content_findings(("s=" + fake_google_secret()).encode("ascii")))
 
     def test_a_high_entropy_value_next_to_a_secret_like_name_is_found(self):
-        for text in ('api_key = "q8Zr2VtN6xLm4PwK9sYb3HdC7fGa5JeU"', "DB_PASSWORD=9f86d081884c7d659a2feaa0c55ad015",
-                     '{"client_secret": "q8Zr2VtN6xLm4PwK9sYb3HdC7fGa5JeU"}', "auth_token: AbCdEfGhIj1234567890xyz"):
+        opaque = "q8Zr2VtN6xLm4PwK" + "9sYb3HdC7fGa5JeU"
+        for text in (f'api_key = "{opaque}"', "DB_PASSWORD=" + "9f86d081884c7d65" + "9a2feaa0c55ad015",
+                     '{"client_secret": "' + opaque + '"}', "auth_token: " + "AbCdEfGhIj1" + "234567890xyz"):
             with self.subTest(text=text):
                 self.assertTrue(gitscan.content_findings(text.encode("ascii")), text)
 

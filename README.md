@@ -24,7 +24,7 @@ second model or a person.
 |---|---|---|---|
 | 1, routine | Anything no rule matches: reading, editing source, tests, `git status`, deleting scratch output | Nothing; it runs | Nothing to enforce |
 | 2, non-trivial | Dependency changes (`npm install <pkg>`, `pip install <pkg>`, `cargo add`, ...), migration authoring (`alembic revision`, `prisma migrate dev`, ...), and a finished change set that is large or touches sensitive paths | One consult verdict on record for that exact decision, from an advisor of another model family (or two failed consult attempts, after which the agent proceeds on its own judgment and that is logged) | `agentsitter run` / `check`, the agent-harness hook, and the harness `Stop` hook for change sets |
-| 3, irreversible | Commits, pushes, merges, rebases, history rewrites, publishes, deploys, infrastructure applies, HTTP writes to non-local hosts, mail, secret-store writes, `.env` writes, privilege elevation, deletion outside scratch space, and anything that touches the governance system itself | A signed approval for that exact action, made by the approver with `agentsitter approve` in their own terminal; each approval works once and expires (15 minutes by default). Opt-in exception: feature-branch commits and non-force pushes, see [below](#autonomous-feature-branch-git-opt-in) | Git hooks (commit, merge commit, push, rebase), `agentsitter run` / `check`, and the agent-harness hook (shell commands and edits to protected files) |
+| 3, irreversible | Commits, pushes, merges, rebases, history rewrites, publishes, deploys, infrastructure applies, HTTP writes to non-local hosts, mail, secret-store writes, `.env` writes, privilege elevation, deletion outside scratch space, and anything that touches the governance system itself | A signed approval for that exact action, made by the approver with `agentsitter approve` in their own terminal; each approval works once and expires (15 minutes by default). Opt-in exception: feature-branch commits and non-force pushes, see [below](#autonomous-feature-branch-git-opt-in), and in repositories you list, default-branch merges and reviewed pull request merges, see [owner mode](#owner-mode-for-listed-repositories) | Git hooks (commit, merge commit, push, rebase), `agentsitter run` / `check`, and the agent-harness hook (shell commands and edits to protected files) |
 
 The highest lane found in a command wins. `npm install left-pad && git push` is lane 3.
 
@@ -263,7 +263,8 @@ of the config. It is off for everyone until you do:
     "autonomous_feature_branch": true,
     "protected_branches": ["main", "master"],
     "allowed_remotes": ["origin"],
-    "max_file_bytes": 5242880
+    "max_file_bytes": 5242880,
+    "autonomous_repositories": []
   }
 }
 ```
@@ -271,8 +272,8 @@ of the config. It is off for everyone until you do:
 Only the installed `pre-commit` and `pre-push` hooks ever act on this. The
 shell rules keep guarding what the hooks cannot see, so an amend, `--no-verify` or `-n`, an option before
 the subcommand (`-C`, `-c`, `--git-dir`, ...), a changed directory or an
-environment assignment still makes the command itself lane 3. A merge commit and
-a rebase are never waived. The waiver only replaces the signed approval that the
+environment assignment still makes the command itself lane 3. A rebase is never
+waived, and a merge commit only in [owner mode](#owner-mode-for-listed-repositories). The waiver only replaces the signed approval that the
 hook would otherwise ask for, and it fails closed: whenever a check cannot be
 settled, or git errors or times out, the hook falls back to the normal signed
 approval and says why on stderr and in the audit ledger (`audit.jsonl` in the
@@ -281,7 +282,7 @@ state directory).
 A commit needs no approval only when all of these hold:
 
 - `HEAD` is a branch (`refs/heads/...`), not a detached commit;
-- no merge is being concluded (`MERGE_HEAD` is absent);
+- no merge is being concluded (`MERGE_HEAD` is absent), except in owner mode;
 - the branch is not protected.
 
 A push needs no approval only when every ref update in it meets all of these:
@@ -303,12 +304,13 @@ wildcards (`release/*`). Run `git remote set-head origin -a` once so that a
 default branch such as `trunk` is picked up; `agentsitter status` tells you when
 it is not set.
 
-The scan reads the commits the push would publish, not the work tree and not
-only the tip. For an existing branch that is `<remote commit>..<pushed commit>`;
-for a new branch it is everything not already reachable from a commit the
-destination holds now. The hook asks the destination itself (`git ls-remote` on
+The scan runs on every push, with this setting on or off, before anything can let
+the push through. If it cannot run, the push is refused (exit 23) and no approval
+request is opened. It reads the commits the push would publish, not the work tree
+and not only the tip: everything not already reachable from a commit the
+destination holds now, on any of its branches. The hook asks the destination itself (`git ls-remote` on
 the URL git is pushing to), because local remote-tracking refs can be stale or
-belong to another URL; if it cannot ask, the push needs an approval. It uses only the Python standard library. In every file a commit adds or
+belong to another URL; if it cannot ask, the push is refused. It uses only the Python standard library. In every file a commit adds or
 changes (a merge is judged by what differs from all its parents), it looks for:
 
 - a blob larger than `max_file_bytes`;
@@ -322,7 +324,9 @@ changes (a merge is judged by what differs from all its parents), it looks for:
 A finding names the kind, the path and a short commit id. It never repeats the
 matched text. This is a tripwire for accidents, not a secret manager: a
 determined agent can encode a secret past a pattern, and commit messages are not
-scanned. An approver can still sign the push if a finding is a false positive.
+scanned. Outside owner mode an approver can still sign the push if a finding is a
+false positive: the findings are part of what is signed, and `agentsitter approve`
+shows them. In owner mode nothing carries a finding through.
 
 The checks trust the repository's own state, and git has too many ways to change
 that state for a list of dangerous commands ever to be complete. So while the
@@ -403,9 +407,76 @@ hook sees a commit only as a tree, so an amend that bypasses the harness hook is
 not noticed at commit time (the push fast-forward check still catches the
 rewrite). Remote names are trusted as configured. Keep the remote's real branch
 protection on: it is the only control that does not depend on this machine.
-`agentsitter status` warns for each of the two hooks that is not installed in
-the repository: without `pre-commit` no commit is waived, and without
-`pre-push` no push is.
+`agentsitter status` warns for each of these hooks that is not installed in
+the repository: without `pre-commit` no commit is waived, without
+`pre-push` no push is, and in owner mode without `pre-merge-commit` no merge is.
+
+### Owner mode for listed repositories
+
+In a repository that is yours alone, you can also let the agent bring a feature
+branch up to date and merge a reviewed pull request without a signature. List the
+main checkout of each such repository:
+
+```json
+{
+  "git": {
+    "autonomous_feature_branch": true,
+    "autonomous_repositories": ["/work/myapp"]
+  }
+}
+```
+
+Each entry is the absolute path of one main checkout. There is no wildcard. A linked
+worktree counts as the checkout it belongs to, which git's common directory names,
+wherever the worktree is. Paths are compared as they resolve, and on Windows ignoring
+case and the kind of slash. If git cannot answer, or the repository is a submodule,
+is bare or keeps its git directory elsewhere, it is not in owner mode. Neither is a
+command that runs with `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE` set.
+`agentsitter status` says which holds. Every other repository keeps the rules above.
+
+What changes in owner mode:
+
+- **Merging the default branch.** `git merge origin/main` into a feature branch needs no
+  signature. The hooks waive a merge commit, and a commit that concludes a merge, when
+  `HEAD` is on a branch that is not protected and every merged commit is on the default
+  branch of an allowed remote, as last fetched. That needs `<remote>/HEAD` to be set
+  (`git remote set-head origin -a`). The command is left to the hooks only when
+  `pre-merge-commit` and `pre-commit` are installed, nothing else on the line can switch
+  branches, and it has a plain form: one ref with `--no-edit`, `--no-ff`, `--ff`, `-m`,
+  `--message`, `-q` or `-v`, or `--abort` or `--continue` alone. On a protected branch it
+  stays lane 3, because git runs no hook on a fast-forward.
+- **A failed scan is final.** A push with a finding is refused (exit 23), without an
+  approval request. Take the file out of the branch history, then push again.
+- **A reviewed pull request.** `gh pr merge <number> --merge --match-head-commit <sha>`
+  (or `--squash` or `--rebase`) needs no signature when it stands alone on its line, the
+  full commit id is the local `HEAD`, and another model family approved exactly that
+  commit:
+
+  ```sh
+  agentsitter consult --decision pr-merge:<sha> --seat code --brief-file <file>
+  gh pr merge <number> --merge --match-head-commit <sha>
+  ```
+
+  Only a first line that says `VERDICT: APPROVE` and nothing else counts. Unlike lane 2,
+  there is no fallback: a failed, timed out or rejecting review never unlocks the merge.
+  The consult adds the real diff against the remote's default branch to the brief, up to
+  `supervise.max_review_diff_bytes` (less for an advisor CLI that takes its prompt as an
+  argument), lists every changed file and names those not shown in full. The reviewer may
+  read those in the checkout, so the consult is refused while tracked files differ from
+  `HEAD`. It is also refused when git gives no diff for a changed file. Any other form
+  stays lane 3: `--admin`, `--delete-branch`, `--repo`, `--auto`, a URL, a branch name, a
+  message option, a variable, or `GH_REPO` or `GH_HOST` in the environment.
+
+Each waived step and each refusal is written to `audit.jsonl` with its reason.
+Commits, merges and pushes on a protected branch, force pushes, rebase, amend, remote
+branch deletion, tags, `gh api` writes, releases and edits to agentsitter's own files
+stop for you as before.
+
+Limits. Agentsitter does not look at CI: branch protection with required checks does
+that on the server, and `--admin`, which would go around it, stays lane 3. The review is
+of the diff against the default branch; a pull request with another base is not told
+apart. The commit pin holds, whichever pull request the number names. A fast-forward
+of a feature branch runs no hook, so its commits are first checked when they are pushed.
 
 ## Autonomous continuation mode (opt-in)
 
@@ -645,6 +716,7 @@ Codes from `agentsitter` commands (`agentsitter/codes.py`):
 | 20 | Lane 3: a signed human approval is required |
 | 21 | The approval on file is not valid (expired, badly signed, or for another action) |
 | 22 | The `approve`, `auto on`/`off` or `supervise` command refused (agent session, non-TTY, or not confirmed) |
+| 23 | A push was refused by the secret and size scan, or could not be scanned; no approval request was opened |
 | 30 | A supervised run ended, and not every task is done |
 
 The agent-harness hook itself exits 0 (allow) or 2 (block). A git hook exits
@@ -698,7 +770,8 @@ working tree all day. Unknown top-level keys are an error.
 | `git.autonomous_feature_branch` | `false` | Opt in to commits and non-force pushes of feature branches without a signed approval. See [Autonomous feature-branch git](#autonomous-feature-branch-git-opt-in). |
 | `git.protected_branches` | `["main", "master"]` | Branches that always need an approval. Compared as full refs, ignoring case; wildcards allowed. The default branch named by `origin/HEAD` is protected as well. Must not be empty. |
 | `git.allowed_remotes` | `["origin"]` | Remote names a feature branch may be pushed to without an approval. Plain names only, never URLs. Must not be empty. |
-| `git.max_file_bytes` | `5242880` | A pushed file larger than this needs an approval. A positive integer. |
+| `git.max_file_bytes` | `5242880` | A pushed file larger than this is a scan finding: the push needs an approval, and in owner mode it is refused. A positive integer. |
+| `git.autonomous_repositories` | `[]` | Absolute paths of main checkouts in owner mode. Acts only while `git.autonomous_feature_branch` is on. See [Owner mode](#owner-mode-for-listed-repositories). |
 | `auto.max_nudges` | `10` | Maximum `Stop` nudges per activation (1..100). |
 | `auto.max_stalled_nudges` | `2` | The stall breaker trips when this many consecutive stops show an unchanged fingerprint, or a fingerprint or checkpoint error (1..20). A passing ad-hoc checkpoint resets the count. |
 | `auto.max_question_blocks` | `5` | Maximum blocked `question_tools` calls before disabling `auto` (1..50). |
