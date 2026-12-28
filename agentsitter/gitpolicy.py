@@ -56,12 +56,14 @@ class Branches:
         return folded in self.defaults or any(fnmatch.fnmatchcase(folded, p) for p in self.patterns)
 
 
-# Set in the environment, these make git act on another repository than the one it is run in.
-REDIRECTS = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+# Set in the environment, these make git act on another repository than the one it is run in, read
+# its objects or its index from another place, or follow settings that no config file holds.
+REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 
 
 def redirected(env=None):
-    """True when the environment of a command points git at a repository of its own choice."""
+    """True when the environment of a command points git somewhere of its own choice."""
     return any(name in (os.environ if env is None else env) for name in REDIRECTS)
 
 
@@ -73,7 +75,7 @@ def owner_mode(cfg, cwd=None, env=None):
     that common directory: it must be the common directory or lie in its `worktrees`.
 
     With `cwd` a command that is still to run is judged, in the environment `env`. Without
-    it one of our git hooks asks. There git itself has set GIT_DIR, but never GIT_COMMON_DIR.
+    it one of our git hooks asks. There git itself has set GIT_DIR and others, but never GIT_COMMON_DIR.
     """
     settings = cfg.get("git", {})
     if not settings.get("autonomous_feature_branch") or not settings.get("autonomous_repositories"):

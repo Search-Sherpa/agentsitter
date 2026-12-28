@@ -269,9 +269,11 @@ def _autonomy_status(cfg, root):
              f"  allowed remotes: {', '.join(settings['allowed_remotes'])}; "
              f"largest file in a push: {settings['max_file_bytes']} bytes"]
     owner = gitpolicy.owner_mode(cfg, root)
+    placed = [name for name in gitpolicy.REDIRECTS if name in os.environ]
     lines.append("  owner mode: " + (
         "ON for this repository: merging the remote default branch into a feature branch, and an independently "
         "approved `gh pr merge`, need no signature; a push that fails the scan is refused" if owner
+        else f"off while {', '.join(placed)} is set in the environment" if placed
         else "off for this repository (its main checkout is not in git.autonomous_repositories)"))
     what = {"pre-commit": "commits", "pre-push": "pushes", "pre-merge-commit": "merges"}
     for name in hooks.OWNER_HOOKS if owner else hooks.AUTONOMOUS_HOOKS:
@@ -306,8 +308,9 @@ def cmd_status(args):
     root = lanes.project_root(os.getcwd())
     budget = cfg["budget"]
     print(f"builder family: {family}")
-    print(f"consults this window: {len(consult.window(st))} of {budget['per_window']} "
-          f"(per decision: {budget['per_decision']})")
+    rolling = "" if budget["window_seconds"] is None else f"; a consult counts for {budget['window_seconds']} seconds"
+    print(f"consults this window: {len(consult.window(st, cfg))} of {budget['per_window']} "
+          f"(per decision: {budget['per_decision']}{rolling})")
     present = [name for name in hooks.HOOK_NAMES if hooks.installed(root, name)]
     print(f"git hooks installed: {', '.join(present) if present else 'none'}")
     old = [name for name in hooks.HOOK_NAMES if hooks.stale(root, name)]

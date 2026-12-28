@@ -1,12 +1,14 @@
 """Lane 2 mechanics: cross-family routing, self-exclusion, verdict checks and the consult budget."""
 
 import json
+import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from agentsitter import codes, config, consult
+from agentsitter import codes, config, consult, enforce
 
 from . import helpers
 
@@ -210,6 +212,106 @@ class ConsultCommandTest(Base):
         fourth = self.consult(env, "d3")
         self.assertEqual(fourth.returncode, codes.BUDGET_EXHAUSTED, fourth.stderr)
         self.assertEqual(len(self.stub_calls()), 3)
+
+    def ledger(self, env, *records):
+        st = consult_state(self.work, env)
+        for record in records:
+            st.append("consults", {"status": "verdict", **record})
+        return st
+
+    def test_a_rolling_window_counts_only_what_is_inside_it(self):
+        now = int(time.time())
+        rolling = self.env(config_override={"budget": {"per_window": 2, "window_seconds": 3600}})
+        self.ledger(rolling, {"decision": "a", "at": now - 3700}, {"decision": "b", "at": now - 60})
+        self.assertIn("consults this window: 1 of 2 (per decision: 2; a consult counts for 3600 seconds)",
+                      helpers.cli(["status"], rolling, self.work).stdout)
+        self.assertEqual(self.consult(rolling, "c").returncode, codes.OK)
+        full = self.consult(rolling, "d")
+        self.assertEqual(full.returncode, codes.BUDGET_EXHAUSTED)
+        self.assertIn("stops counting 3600 seconds after", full.stderr)
+
+    def test_without_window_seconds_every_consult_counts_until_a_reset(self):
+        env = self.env(config_override={"budget": {"per_window": 2}})
+        st = self.ledger(env, {"decision": "a", "at": 1}, {"decision": "b", "at": 1})
+        self.assertIn("consults this window: 2 of 2 (per decision: 2)", helpers.cli(["status"], env, self.work).stdout)
+        done = self.consult(env, "c")
+        self.assertEqual(done.returncode, codes.BUDGET_EXHAUSTED)
+        self.assertNotIn("stops counting", done.stderr)
+        st.append("budget-resets", {"consults_before": 2})
+        self.assertEqual(self.consult(env, "c").returncode, codes.OK)
+
+    def test_a_reset_clears_a_rolling_window_too(self):
+        env = self.env(config_override={"budget": {"per_window": 1, "window_seconds": 3600}})
+        st = self.ledger(env, {"decision": "a"})
+        self.assertEqual(self.consult(env, "b").returncode, codes.BUDGET_EXHAUSTED)
+        st.append("budget-resets", {"consults_before": 1})
+        self.assertEqual(self.consult(env, "b").returncode, codes.OK)
+
+    def test_a_record_whose_time_cannot_be_trusted_still_counts(self):
+        env = self.env(config_override={"budget": {"per_window": 1, "window_seconds": 3600}})
+        cfg = config.load(env)
+        for at in (int(time.time()) + 10 ** 6, None, "1", True, 1.5, [1]):
+            with self.subTest(at=at):
+                st = consult_state(self.work, {**env, "AGENTSITTER_STATE_DIR": str(self.tmp / f"state-{at}".replace(" ", ""))})
+                st.append("consults", {"decision": "a", "status": "verdict", "at": at})
+                self.assertEqual(len(consult.window(st, cfg)), 1)
+
+    def test_the_cap_of_one_decision_does_not_roll(self):
+        # Otherwise a rejected question could be put again every day until it is answered as wished.
+        env = self.env(config_override={"budget": {"window_seconds": 3600}})
+        st = self.ledger(env, *[{"decision": "d1", "status": "failed", "at": 1}] * 2)
+        self.assertEqual(self.consult(env, "d1").returncode, codes.BUDGET_EXHAUSTED)
+        self.assertTrue(consult.has_cover(st, config.load(env), "d1")[0], "two failures still fall back")
+        self.assertEqual(self.consult(env, "d2").returncode, codes.OK)
+
+    def test_a_lane_2_command_is_told_when_a_rolling_window_is_full(self):
+        env = self.env(config_override={"budget": {"per_window": 1, "window_seconds": 3600}})
+        st, cfg = self.ledger(env, {"decision": "a"}), config.load(env)
+        full = enforce.consult_outcome(st, cfg, "b", "code", 2, "it")
+        self.assertEqual(full.code, codes.BUDGET_EXHAUSTED)
+        self.assertIn("stops counting 3600 seconds after", full.message)
+        st = self.ledger({**env, "AGENTSITTER_STATE_DIR": str(self.tmp / "old")}, {"decision": "a", "at": 1})
+        self.assertEqual(enforce.consult_outcome(st, cfg, "b", "code", 2, "it").code, codes.CONSULT_REQUIRED)
+
+    def test_window_seconds_is_a_positive_whole_number_or_null(self):
+        for value in (None, 1, 86400):
+            config.validate(config.merge(config.defaults(), {"budget": {"window_seconds": value}}))
+        for value in (0, -1, True, False, 1.5, "86400", [], {}):
+            with self.subTest(value=value):
+                with self.assertRaises(config.ConfigError):
+                    config.validate(config.merge(config.defaults(), {"budget": {"window_seconds": value}}))
+
+    def started_in(self, *args, cwd, family="claude", advisor="gemini"):
+        log = self.tmp / f"cwd-{len(list(self.tmp.glob('cwd-*')))}.log"
+        done = helpers.cli(["consult", "--decision", log.name, "--seat", "code", "--advisor", advisor,
+                            "--brief-file", str(self.brief), *args], self.env(family=family, STUB_CWD_LOG=str(log)), cwd)
+        self.assertEqual(done.returncode, codes.OK, done.stderr)
+        return os.path.realpath(log.read_text(encoding="utf-8").strip())
+
+    def test_every_advisor_starts_at_the_top_of_the_checkout(self):
+        top = helpers.make_repo(self.work / "repo")
+        sub = top / "a" / "b"
+        sub.mkdir(parents=True)
+        for advisor in WRAPPERS:
+            family = "codex" if advisor == "claude" else "claude"
+            with self.subTest(advisor=advisor):
+                self.assertEqual(self.started_in(cwd=sub, family=family, advisor=advisor), os.path.realpath(top))
+        self.assertEqual(self.started_in("--cwd", "repo/a", cwd=self.work), os.path.realpath(top), "a relative --cwd")
+
+    def test_outside_a_repository_an_advisor_starts_in_the_folder_that_is_named(self):
+        named = self.work / "plain"
+        named.mkdir()
+        self.assertEqual(self.started_in("--cwd", "plain", cwd=self.work), os.path.realpath(named))
+        self.assertEqual(self.started_in(cwd=named), os.path.realpath(named))
+        # The wrapper is told the full path: a relative one would be looked up from that folder again.
+        given = self.tmp / "args.log"
+        done = helpers.cli(["consult", "--decision", "d1", "--seat", "ux", "--brief-file", str(self.brief), "--cwd", "plain"],
+                           self.env(STUB_ARGS_LOG=str(given)), self.work)
+        self.assertEqual(done.returncode, codes.OK, done.stderr)
+        words = given.read_text(encoding="utf-8").splitlines()
+        folder = words[words.index("--add-dir") + 1]
+        self.assertTrue(os.path.isabs(folder), folder)
+        self.assertEqual(os.path.realpath(folder), os.path.realpath(named))
 
     def test_a_non_ascii_answer_reaches_stdout_as_utf8(self):
         env = self.env(stub_mode="unicode")

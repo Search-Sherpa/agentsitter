@@ -14,9 +14,6 @@ from . import config, consult, gitpolicy, gitscan, hooks, lanes, manifest as man
 from .display import clean_text, has_credential
 from .runs import RunError
 
-# Set for one repository or one command, these would send every git call here somewhere else.
-GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
 ADVISOR_CLI = {"claude": "claude", "gemini": "agy", "codex": "codex", "grok": "grok"}
 # Options that make a harness skip the settings the agent hook is in.
 HOOKLESS_OPTIONS = ("--bare", "--setting-sources", "--safe-mode", "--ignore-user-config")
@@ -53,7 +50,7 @@ def resolve_base(root, name):
 
 def check_repository(root, cfg, env):
     """What holds for the whole repository. Checked at launch and again on every resume."""
-    placed = [name for name in GIT_LOCATION if env.get(name)]
+    placed = [name for name in gitpolicy.REDIRECTS if env.get(name)]
     if placed:
         raise RunError(f"{', '.join(placed)} is set, so git would not act on this repository")
     if not cfg["git"]["autonomous_feature_branch"]:

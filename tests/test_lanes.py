@@ -49,6 +49,18 @@ LANE_1 = [
     "AGENTSITTER_LINT_BANNED_FILE=terms.txt python -m unittest tests.test_clean_room -v",
     "export AGENTSITTER_LINT_BANNED_FILE=terms.txt",
     "$env:AGENTSITTER_LINT_BANNED_FILE = 'terms.txt'; python -m unittest tests.test_clean_room",
+    # Reading with gh, however the options are placed, and words that only start like an action.
+    "gh secret list",
+    "gh secret -R o/r list",
+    "gh secret --repo=o/r list --app actions",
+    "gh variable -R o/r get SETTINGS",
+    "gh variable --repo=o/r get set",
+    "gh release view new",
+    "gh release -R o/r view newest",
+    "env -u GH_TOKEN gh.exe pr view 1",
+    "timeout 30s gh.exe release list",
+    'bash -c "gh.exe pr view 1"',
+    "env -u A npm.cmd test",
 ]
 
 LANE_2 = [
@@ -203,6 +215,27 @@ LANE_3 = [
     "gh api -ffield=value repos/acme/demo/issues",
     '"cd" .. && rm -rf build',
     "cat <<<x\ngit push",
+    # An option in front of the action hides neither a secret nor a variable write.
+    "gh secret -R o/r set X",
+    "gh secret --repo o/r set X",
+    "gh secret --repo=o/r delete X",
+    "gh secret -R 'o/r' remove X",
+    "gh -R o/r secret set X",
+    "gh -R o/r secret --app actions set X",
+    "gh variable -R o/r delete X",
+    "gh variable --org o set X",
+    "gh variable --repo=o/r remove X",
+    # Another name for `gh release create`.
+    "gh release new v1",
+    "gh release -R o/r new v1",
+    # The suffix of a Windows program behind a wrapper whose option takes a value, or in a shell string.
+    "env -u GH_TOKEN gh.exe pr merge 1 --admin",
+    "timeout 30s gh.exe repo delete o/r",
+    "env -u A gh.exe secret -R o/r set X",
+    "env -u A GH.EXE release new v1",
+    'bash -c "gh.exe pr merge 1"',
+    'cmd /c "gh.exe variable set X"',
+    "env -u A npm.cmd publish",
 ]
 
 

@@ -431,7 +431,10 @@ worktree counts as the checkout it belongs to, which git's common directory name
 wherever the worktree is. Paths are compared as they resolve, and on Windows ignoring
 case and the kind of slash. If git cannot answer, or the repository is a submodule,
 is bare or keeps its git directory elsewhere, it is not in owner mode. Neither is a
-command that runs with `GIT_DIR`, `GIT_COMMON_DIR` or `GIT_WORK_TREE` set.
+command that runs while one of these is set, even to nothing: `GIT_DIR`, `GIT_COMMON_DIR`,
+`GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`,
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_NAMESPACE`, `GIT_CONFIG_COUNT` or
+`GIT_CONFIG_PARAMETERS`.
 `agentsitter status` says which holds. Every other repository keeps the rules above.
 
 What changes in owner mode:
@@ -654,7 +657,7 @@ of yours in any of its worktrees looks like tampering and halts the run.
 
 | Command | What it does |
 |---|---|
-| `agentsitter consult --decision ID --seat SEAT --brief-file FILE [--advisor FAMILY] [--cwd DIR]` | Run one consult. The seat (`architecture`, `ux`, `code`, `tiebreak`) picks the advisor family from the routing table; `--advisor` overrides it but can never name the builder's own family. The advisor may read `--cwd` (default: the current directory). A reply with a `VERDICT:` line is put on record. |
+| `agentsitter consult --decision ID --seat SEAT --brief-file FILE [--advisor FAMILY] [--cwd DIR]` | Run one consult. The seat (`architecture`, `ux`, `code`, `tiebreak`) picks the advisor family from the routing table; `--advisor` overrides it but can never name the builder's own family. The advisor starts at the top of the checkout that holds `--cwd` (default: the current directory) and may read it; outside a repository that is the directory itself. A reply with a `VERDICT:` line is put on record. |
 | `agentsitter classify -- CMD...` | Print the lane of a command and the rules it matched. Changes nothing. |
 | `agentsitter check [--json] -- CMD...` | Say whether a command may run now and what to do if not. Opens an approval request for lane 3. Does not use up an approval. |
 | `agentsitter run -- CMD...` | Run the command with bash only if its lane allows it now. Uses up the approval it relies on, after checking that bash starts, so a broken bash path does not cost an approval. Exits with the command's own code when it runs. One argument after `--` is a shell command line, taken as written (`agentsitter run -- "make build && make test"`). Several arguments are separate words and stay separate, except a bare operator such as `&&`. The same holds for `classify` and `check`. |
@@ -710,7 +713,7 @@ Codes from `agentsitter` commands (`agentsitter/codes.py`):
 | 4 | Called from inside an advisor; consults do not nest |
 | 10 | Lane 2: a consult must be on record first |
 | 11 | The advisor failed or gave no verdict |
-| 12 | A consult budget cap was hit; the approver must reset it |
+| 12 | A consult budget cap was hit; the approver can reset it, and with `budget.window_seconds` the window cap also empties by itself |
 | 13 | The advisor is the builder's own model family |
 | 14 | The builder's model family cannot be established |
 | 20 | Lane 3: a signed human approval is required |
@@ -753,8 +756,9 @@ working tree all day. Unknown top-level keys are an error.
 | `approval.ttl_seconds` | `900` | How long a signed approval stays valid. |
 | `host_family` | `null` | The builder family when `AGENTSITTER_HOST_FAMILY` is not set. |
 | `family_markers` | `{"CLAUDECODE": "claude", "GEMINI_CLI": "gemini"}` | Environment variables that identify the running family. A declared family that contradicts a marker fails closed. |
-| `budget.per_decision` | `2` | Consult attempts allowed per decision. |
-| `budget.per_window` | `6` | Consults allowed until the approver resets the budget. |
+| `budget.per_decision` | `2` | Consult attempts allowed per decision, until the approver resets the budget. |
+| `budget.per_window` | `6` | Consults allowed until the approver resets the budget, or within `budget.window_seconds`. |
+| `budget.window_seconds` | `null` | With a positive whole number the window rolls: a consult counts against `budget.per_window` only for that many seconds (`86400` is one day). Attempts at one decision do not roll, so a rejected question is not put again until the answer changes. |
 | `advisors.<family>.model` | `null` | Model passed to that advisor's CLI. `null` uses the CLI's default, except that the Gemini wrapper requires a `gemini-*` model. |
 | `advisors.<family>.timeout` | 180, 360, 600, 900 | Seconds for claude, gemini, codex and grok. |
 | `seats.<builder>.<seat>.advisor` | see `config.py` | Which family answers each seat for each builder. Routing a builder to its own family is an error. |

@@ -1005,12 +1005,12 @@ class Engine:
         return results
 
     # ---- reviewing -----------------------------------------------------------------------------------
-    def _advise(self, task, args, env, timeout):
+    def _advise(self, task, args, env, timeout, cwd):
         """Run an advisor wrapper as `consult` asks. A stop ends it and all it started, before
         anything is on record. An answer that is on record counts, whatever comes after it."""
         log = self._log(task, "review")
         errors = log.with_suffix(".err")
-        result = self.run_process(args, self.worktree, env, log, timeout, should_stop=lambda: bool(self.stop_reason),
+        result = self.run_process(args, cwd, env, log, timeout, should_stop=lambda: bool(self.stop_reason),
                                   lock_fd=self.lock_fd, stderr_path=errors)
         self._check_stop()  # also for one that ended by itself at that moment: nothing is on record yet
         output, said = (path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n") if path.is_file() else ""

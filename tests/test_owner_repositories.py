@@ -7,10 +7,11 @@ the tests ask what the shell rules decide about it.
 import io
 import json
 import os
+import time
 import unittest
 from unittest import mock
 
-from agentsitter import cli, codes, config, enforce, gate, gitpolicy, gitscan, lanes, prmerge, state
+from agentsitter import cli, codes, config, consult, enforce, gate, gitpolicy, gitscan, lanes, prmerge, state
 
 from . import helpers
 from .test_autonomous_git import BLOCK, ZERO, Fixture, fake_github, fake_openai
@@ -134,7 +135,11 @@ class OwnerModeTest(OwnerFixture):
     def test_an_environment_that_points_git_elsewhere_is_not_owner_mode(self):
         other = helpers.make_repo(self.tmp / "other")
         git_dir = str(self.repo / ".git")
-        for name, value in (("GIT_COMMON_DIR", git_dir), ("GIT_DIR", git_dir), ("GIT_WORK_TREE", str(self.repo))):
+        for name, value in (("GIT_COMMON_DIR", git_dir), ("GIT_DIR", git_dir), ("GIT_WORK_TREE", str(self.repo)),
+                            ("GIT_INDEX_FILE", str(self.tmp / "index")), ("GIT_NAMESPACE", "x"),
+                            ("GIT_OBJECT_DIRECTORY", str(self.repo / ".git" / "objects")),
+                            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", str(other / ".git" / "objects")),
+                            ("GIT_CONFIG_COUNT", "0"), ("GIT_CONFIG_PARAMETERS", "'a.b=c'")):
             for place in (other, self.repo):
                 with self.subTest(name=name, place=place.name):
                     env = {**self.env, name: value}
@@ -592,6 +597,21 @@ class PrMergeTest(OwnerFixture):
         cfg = config.merge(self.cfg, {"budget": {"per_window": 1}})
         outcome = enforce.check_command(self.pr_merge(), str(self.repo), cfg, self.env, self.state)
         self.assertEqual(outcome.code, codes.BUDGET_EXHAUSTED)
+        # With a rolling window the same record stops counting when it is old enough.
+        cfg = config.merge(cfg, {"budget": {"window_seconds": 3600}})
+        self.assertEqual(self.pr_merge_code(cfg), codes.BUDGET_EXHAUSTED)
+        with mock.patch.object(consult.time, "time", return_value=time.time() + 3700):
+            self.assertEqual(self.pr_merge_code(cfg), codes.CONSULT_REQUIRED)
+
+    def pr_merge_code(self, cfg):
+        return enforce.check_command(self.pr_merge(), str(self.repo), cfg, self.env, self.state).code
+
+    def test_a_rejected_commit_gets_no_new_attempts_when_the_window_rolls_on(self):
+        self.on_feature()
+        cfg = config.merge(self.cfg, {"budget": {"window_seconds": 3600}})
+        for _ in range(2):
+            self.state.append("consults", {"decision": "pr-merge:" + self.head(), "status": "verdict", "at": 1})
+        self.assertEqual(self.pr_merge_code(cfg), codes.BUDGET_EXHAUSTED)
 
     def test_the_names_and_wrappers_a_pinned_merge_may_have(self):
         sha = "a1" * 20
@@ -662,6 +682,8 @@ class NotListedTest(OwnerFixture):
         done = self.cli("status")
         self.assertIn("owner mode: ON for this repository", done.stdout)
         self.assertNotIn("WARNING", done.stdout)
+        self.env["GIT_CONFIG_COUNT"] = "0"
+        self.assertIn("owner mode: off while GIT_CONFIG_COUNT is set in the environment", self.cli("status").stdout)
 
 
 del Fixture, OwnerFixture  # so that they are not collected here again

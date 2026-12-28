@@ -115,9 +115,9 @@ def consult_outcome(state, cfg, decision, seat, lane, what):
         note = ("a consult verdict is on record" if verdict_on_file
                 else "the consult attempts failed; proceed on your own judgment, which is logged")
         return Outcome(codes.OK, lane, status, f"{what}: {note}.", decision=decision, seat=seat)
-    if len(consult.window(state)) >= cfg["budget"]["per_window"]:
+    if len(consult.window(state, cfg)) >= cfg["budget"]["per_window"]:
         message = (f"{what} needs a consult, but the consult budget for this window is used up. Stop and "
-                   "report your progress to the approver, who can run `agentsitter budget reset`.")
+                   "report your progress to the approver, who can run `agentsitter budget reset`." + consult.rolls(cfg))
         return Outcome(codes.BUDGET_EXHAUSTED, lane, "budget-exhausted", message, decision=decision, seat=seat)
     message = (f"{what} is lane 2 and needs one cross-family consult on record first. Write the question "
                "and its context to a brief file, then run: "
@@ -276,9 +276,8 @@ def _pr_merge_outcome(state, cfg, sha, lane, what):
     if prmerge.approved(consult._receipt_path(state, decision), decision):
         return Outcome(codes.OK, lane, "pr-merge-approved", f"{what}: another model family approved {sha[:12]}.",
                        decision=decision, seat="code")
-    recent = consult.window(state)
-    attempts = sum(1 for record in recent if record.get("decision") == decision)
-    if attempts >= cfg["budget"]["per_decision"] or len(recent) >= cfg["budget"]["per_window"]:
+    attempts = sum(1 for record in consult.since_reset(state) if record.get("decision") == decision)
+    if attempts >= cfg["budget"]["per_decision"] or len(consult.window(state, cfg)) >= cfg["budget"]["per_window"]:
         return Outcome(codes.BUDGET_EXHAUSTED, lane, "budget-exhausted",
                        f"{what}: no approving review of {sha[:12]} is on record and the consult budget is used up. "
                        "Failed or rejecting reviews never unlock a merge. Fix the branch, since a new commit is a new "

@@ -23,6 +23,18 @@ Owner mode for repositories you list.
 - Changed for everyone: an option in front of the subcommand no longer hides a `gh`
   publishing command. `gh pr -R o/r merge 1`, `gh release -R o/r create v1` and
   `gh workflow -R o/r run ci.yml` were lane 1 and are now lane 3, like the plain forms.
+- Changed for everyone: the same holds for `gh secret` and `gh variable`
+  (`gh secret -R o/r set X`). `gh release new` is a publishing command like
+  `gh release create`. A program with its Windows suffix is recognized behind a wrapper
+  whose option takes a value (`env -u NAME gh.exe pr merge 1`), and `gh.exe` also in a
+  string that a shell runs. All of these were lane 1 and are now lane 3.
+- New `budget.window_seconds` (default `null`, which changes nothing): a consult counts
+  against `budget.per_window` only for that many seconds. The cap for one decision does
+  not roll.
+- Owner mode is off for a command that runs with any variable set that moves git's index,
+  objects, namespace or settings, not only the repository. `agentsitter status` names it.
+- Every advisor starts at the top of the checkout, also when the consult is run from a
+  folder inside it.
 - New exit code 23: a push was refused by the scan.
 - The scan leaves out every commit the destination already holds, also for a branch that
   was pushed before. Merging the default branch no longer has its commits scanned again.
