@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import codes, prmerge
+from . import codes, lanes, prmerge
 from .config import FAMILIES
 
 ADVISORS_DIR = Path(__file__).resolve().parent / "advisors"
@@ -100,12 +100,28 @@ def route(cfg, builder, seat):
     return advisor, model, timeout
 
 
-def window(state):
+def since_reset(state):
     """Consult records since the most recent budget reset."""
     consults = state.records("consults")
     resets = state.records("budget-resets")
     start = resets[-1].get("consults_before", 0) if resets else 0
     return consults[start:]
+
+
+def window(state, cfg):
+    """The records that count against the window cap: since the reset, and with
+    `budget.window_seconds` set only the recent ones. One whose time is unknown counts."""
+    records, seconds = since_reset(state), cfg["budget"].get("window_seconds")
+    if seconds is None:
+        return records
+    start = time.time() - seconds
+    return [r for r in records if type(r.get("at")) is not int or r["at"] > start]
+
+
+def rolls(cfg):
+    """What to add to a message about a full window, when it empties by itself."""
+    seconds = cfg["budget"].get("window_seconds")
+    return "" if seconds is None else f" A consult also stops counting {seconds} seconds after it was made."
 
 
 def _receipt_path(state, decision):
@@ -116,7 +132,7 @@ def has_cover(state, cfg, decision):
     """(covered, reason): a verdict is on record, or the consult budget for it failed out."""
     if _receipt_path(state, decision).is_file():
         return True, "a consult verdict is on record"
-    failed = [r for r in window(state) if r.get("decision") == decision and r.get("status") != "verdict"]
+    failed = [r for r in since_reset(state) if r.get("decision") == decision and r.get("status") != "verdict"]
     if len(failed) >= cfg["budget"]["per_decision"]:
         return True, f"{len(failed)} consult attempts failed; the builder decides and that is logged"
     return False, "no consult on record for this decision"
@@ -135,11 +151,11 @@ def _text(value):
     return value.decode("utf-8", "replace") if isinstance(value, bytes) else value
 
 
-def _run_wrapper(args, env, timeout):
-    """(exit code, stdout, stderr) of one advisor wrapper."""
+def _run_wrapper(args, env, timeout, cwd):
+    """(exit code, stdout, stderr) of one advisor wrapper, started in `cwd`."""
     try:
         done = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              env=env, timeout=timeout)
+                              env=env, timeout=timeout, cwd=cwd)
         return done.returncode, done.stdout, done.stderr
     except subprocess.TimeoutExpired as exc:
         return TIMED_OUT, _text(exc.stdout), _text(exc.stderr)
@@ -185,16 +201,17 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_
         raise ConsultError(f"unknown advisor {advisor!r}; expected one of {', '.join(WRAPPERS)}", codes.USAGE)
 
     budget = cfg["budget"]
-    recent = window(state)
-    if len(recent) >= budget["per_window"]:
+    if len(window(state, cfg)) >= budget["per_window"]:
         raise ConsultError(f"consult budget exhausted: the window cap of {budget['per_window']} consults is "
-                           "used up; the approver must reset the budget", codes.BUDGET_EXHAUSTED)
-    attempts = sum(1 for r in recent if r.get("decision") == decision)
+                           f"used up; the approver can reset the budget.{rolls(cfg)}", codes.BUDGET_EXHAUSTED)
+    attempts = sum(1 for r in since_reset(state) if r.get("decision") == decision)
     if attempts >= budget["per_decision"]:
         raise ConsultError(f"consult budget exhausted: decision {decision!r} already had {attempts} attempts "
                            f"(per-decision cap {budget['per_decision']}); the approver must reset the budget",
                            codes.BUDGET_EXHAUSTED)
 
+    # Some advisor CLIs read from the folder they are started in, whatever the wrapper is told.
+    cwd = os.path.abspath(lanes.project_root(cwd))
     merging = decision.startswith(prmerge.PREFIX)
     if merging:
         limit = MAX_ARGUMENT_BYTES - len(REPLY_FORMAT) - 2 if advisor in ARGUMENT_ADVISORS else None
@@ -222,7 +239,7 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_
         run_env[f"ASK_{advisor.upper()}_TIMEOUT"] = str(timeout)
         if model:
             run_env[f"ASK_{advisor.upper()}_MODEL"] = str(model)
-        exit_code, output, stderr = run(args, run_env, timeout + 60)
+        exit_code, output, stderr = run(args, run_env, timeout + 60, cwd)
     finally:
         shutil.rmtree(brief_dir, ignore_errors=True)
 

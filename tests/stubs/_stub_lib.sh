@@ -14,6 +14,8 @@ stub_main() {
   [ -n "${STUB_LOG:-}" ] && printf '%s\n' "$name" >> "$STUB_LOG"
   # With STUB_ARGS_LOG set, record the arguments, so a test can see the prompt it was given.
   [ -n "${STUB_ARGS_LOG:-}" ] && printf '%s\n' "$@" >> "$STUB_ARGS_LOG"
+  # With STUB_CWD_LOG set, record the folder it was started in, as the system writes it.
+  [ -n "${STUB_CWD_LOG:-}" ] && { pwd -W 2>/dev/null || pwd -P; } >> "$STUB_CWD_LOG"
   # A codex-style CLI writes its final message to the file named by -o.
   local out="" args=("$@") i
   for ((i = 0; i < ${#args[@]}; i++)); do

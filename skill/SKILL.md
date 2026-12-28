@@ -38,7 +38,8 @@ use `agentsitter check -- <command>` or `agentsitter run -- <command>`.
   applies: the command is allowed and you proceed on your own judgment, which
   is logged.
 - 12 (budget exhausted): stop. Report your progress to the approver, who can
-  reset the budget.
+  reset the budget. If the message says that a consult stops counting after some
+  time, the window cap empties by itself; the cap for one decision does not.
 - 13 or 14 (own family, or family unknown): fix the family setting
   (`AGENTSITTER_HOST_FAMILY` must name your own family). Never consult your
   own family, and never pick a family that is not yours to get past this.

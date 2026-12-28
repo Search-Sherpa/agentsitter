@@ -37,16 +37,20 @@ In scope:
   a scan finding, a merge into a protected branch, or a repository that is not listed
   being treated as listed.
 
-Fixed in the development version, for every setting: up to and including 0.2.1, an option
-between `gh pr` and `merge` (`gh pr -R o/r merge 1`), and the same in `gh release` and
-`gh workflow`, made a publishing command lane 1. Such a command is now lane 3.
+Fixed in the development version, for every setting. Up to and including 0.2.1 these were
+lane 1 and are now lane 3:
+
+- an option between `gh pr` and `merge` (`gh pr -R o/r merge 1`), and the same in
+  `gh release`, `gh workflow`, `gh secret` and `gh variable`;
+- `gh release new`, which is another name for `gh release create`;
+- a program with its Windows suffix behind a wrapper whose option takes a value
+  (`timeout 30s gh.exe repo delete o/r`), and `gh.exe` in a string that a shell runs.
 
 Known gaps, older than this version and still lane 1:
 
-- an option between `gh secret` or `gh variable` and its action (`gh secret -R o/r set X`);
-- `gh release new`, which is another name for `gh release create`;
-- `gh.exe`, with its suffix, behind a wrapper whose option takes a value
-  (`timeout 30s gh.exe repo delete o/r`).
+- `gh release delete-asset`;
+- a program named by its path in a string that a shell runs
+  (`bash -c "/usr/bin/gh pr merge 1"`).
 
 Already documented and not a new report: the limits listed in that section of
 `README.md`, such as commands the classifier does not recognise, and an agent
