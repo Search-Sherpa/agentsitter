@@ -184,14 +184,15 @@ class ScannerTest(unittest.TestCase):
 
     def test_pathological_input_is_scanned_in_linear_time(self):
         # One default-limit blob of each of these took 10 to 18 seconds before the patterns
-        # were made linear; now about one second. The bound leaves room for a slow machine.
+        # were made linear; now about one second. The bound leaves room for a slow machine. It is
+        # on processor time, because other tests can run at the same time.
         for label, data in (("underscores", b"_" * 5242880), ("dots", b"." * 5242880),
                             ("words", b"a_" * 2621440), ("key prefixes", b"sk-" * 1700000),
                             ("headers", b"-----BEGIN " * 400000), ("names", b"token" * 1000000)):
             with self.subTest(shape=label):
-                started = time.monotonic()
+                started = time.process_time()
                 gitscan.content_findings(data)
-                self.assertLess(time.monotonic() - started, 6.0)
+                self.assertLess(time.process_time() - started, 6.0)
 
 
 class FakeGit:
@@ -261,6 +262,16 @@ class ParserFailClosedTest(unittest.TestCase):
                     list(gitscan.read_blobs(FakeGit(out), [self.BLOB], sizes))
 
 
+def _pushed(folder):
+    """A repository, and the bare remote that holds its main branch."""
+    repo, remote = helpers.make_repo(folder / "repo"), folder / "remote.git"
+    helpers.git(repo, "branch", "-M", "main")
+    helpers.git(folder, "init", "-q", "--bare", str(remote))
+    helpers.git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    helpers.git(repo, "remote", "add", "origin", str(remote))
+    helpers.git(repo, "push", "-q", "-u", "origin", "main")  # the human, before any hook exists
+
+
 class Fixture(unittest.TestCase):
     """One repository with a bare remote, a pushed main branch and our hooks installed."""
 
@@ -271,13 +282,9 @@ class Fixture(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.key, public = helpers.make_key(self.tmp, "approver_key")
         self.anchor = helpers.trust(self.tmp, public)
-        self.repo = helpers.make_repo(self.tmp / "repo")
-        helpers.git(self.repo, "branch", "-M", "main")
-        self.remote = self.tmp / "remote.git"
-        helpers.git(self.tmp, "init", "-q", "--bare", str(self.remote))
-        helpers.git(self.remote, "symbolic-ref", "HEAD", "refs/heads/main")
-        helpers.git(self.repo, "remote", "add", "origin", str(self.remote))
-        helpers.git(self.repo, "push", "-q", "-u", "origin", "main")  # the human, before any hook exists
+        self.repo, self.remote = self.tmp / "repo", self.tmp / "remote.git"
+        helpers.copy_of(_pushed, self.tmp)
+        helpers.git(self.repo, "remote", "set-url", "origin", str(self.remote))
         self.configure(self.GIT)
         done = self.cli("install-hooks")
         self.assertEqual(done.returncode, codes.OK, done.stderr)
