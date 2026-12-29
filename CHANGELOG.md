@@ -8,6 +8,47 @@ any release may change behaviour.
 
 Development version, not a release. It holds what is on `main` since 0.2.1.
 
+Tests on several processors.
+
+- New `python -m tests.parallel` runs the same tests as `python -m unittest discover -s tests -t .`,
+  which still works, several at once. It fails when the tests that ran are not the tests that were
+  discovered, and when a worker process dies or reports nothing. The Windows and macOS jobs in
+  CI use it, because the Windows ones had reached their time limit.
+- The Windows jobs in CI run every test for Windows. They used to leave out 73 slow ones.
+
+Owner mode for repositories you list.
+
+- New `git.autonomous_repositories` (default `[]`): absolute paths of main checkouts.
+  With `git.autonomous_feature_branch` on, a merge of an allowed remote's default branch
+  into a feature branch needs no signature there, nor does a `gh pr merge` pinned with
+  `--match-head-commit` to a commit that another model family approved.
+- `agentsitter consult --decision pr-merge:<sha>` checks that `HEAD` is that commit and
+  adds the real diff to the brief. Only a plain `VERDICT: APPROVE` on the first line
+  counts for it, and failed consults never unlock the merge.
+- Changed for everyone: the secret and size scan runs on every push, before a signed
+  approval is considered. Findings are part of what is signed and are shown to the
+  approver. A scan that cannot run refuses the push. In owner mode a finding does too.
+- Changed for everyone: an option in front of the subcommand no longer hides a `gh`
+  publishing command. `gh pr -R o/r merge 1`, `gh release -R o/r create v1` and
+  `gh workflow -R o/r run ci.yml` were lane 1 and are now lane 3, like the plain forms.
+- Changed for everyone: the same holds for `gh secret` and `gh variable`
+  (`gh secret -R o/r set X`). `gh release new` is a publishing command like
+  `gh release create`. A program with its Windows suffix is recognized behind a wrapper
+  whose option takes a value (`env -u NAME gh.exe pr merge 1`), and `gh.exe` also in a
+  string that a shell runs. All of these were lane 1 and are now lane 3.
+- New `budget.window_seconds` (default `null`, which changes nothing): a consult counts
+  against `budget.per_window` only for that many seconds. The cap for one decision does
+  not roll.
+- Owner mode is off for a command that runs with any variable set that moves git's index,
+  objects, namespace or settings, not only the repository. `agentsitter status` names it.
+- Every advisor starts at the top of the checkout, also when the consult is run from a
+  folder inside it.
+- New exit code 23: a push was refused by the scan.
+- The scan leaves out every commit the destination already holds, also for a branch that
+  was pushed before. Merging the default branch no longer has its commits scanned again.
+- A push of a tag that names a file or a tree is refused, because it cannot be scanned.
+- `agentsitter status` says whether the repository is in owner mode.
+
 Fewer approvals for work that changes nothing.
 
 - A command line on which every command is known to only read is lane 1, whatever

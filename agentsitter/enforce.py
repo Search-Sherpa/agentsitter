@@ -13,10 +13,10 @@ import shlex
 import stat
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import codes, consult, gate, hooks, lanes
+from . import codes, consult, gate, gitallow, gitpolicy, gitscan, hooks, lanes, prmerge
 
 RUN_PREFIX = re.compile(
     # agent-babysitter and babysitter are the pre-0.2.0 names.
@@ -60,7 +60,8 @@ def summarize(action):
         return f"commit tree {str(action.get('tree'))[:12]} on {str(action.get('parent'))[:12]} in {action.get('repo')}"
     if kind == "git-push":
         refs = ", ".join(f"{u[0]} -> {u[2]}" for u in action.get("updates", []) if len(u) >= 3)
-        return f"push to {action.get('remote')}: {refs}"
+        found = action.get("scan_findings")
+        return f"push to {action.get('remote')}: {refs}" + (f" ({len(found)} scan findings)" if found else "")
     if kind == "git-rebase":
         return f"rebase {action.get('branch')} onto {action.get('upstream')} in {action.get('repo')}"
     if kind == "edit":
@@ -96,10 +97,11 @@ def approval_outcome(state, action, cfg, env, consume, lane, what, detail=None, 
     return Outcome(code, lane, status, message, request_id=request_id)
 
 
-def record_autonomy(state, hook, allowed, reason):
+def record_autonomy(state, hook, allowed, reason, owner=False):
     """Log one branch-aware git decision. The reason names checks, never secret text."""
+    waived = "owner-repository" if owner else "autonomous-feature-branch"
     state.append("audit", {"git_hook": hook, "lane": 3,
-                           "status": "autonomous-feature-branch" if allowed else "autonomy-declined",
+                           "status": waived if allowed else "autonomy-declined",
                            "code": codes.OK if allowed else codes.APPROVAL_REQUIRED,
                            "reason": reason[:500]})
 
@@ -113,9 +115,9 @@ def consult_outcome(state, cfg, decision, seat, lane, what):
         note = ("a consult verdict is on record" if verdict_on_file
                 else "the consult attempts failed; proceed on your own judgment, which is logged")
         return Outcome(codes.OK, lane, status, f"{what}: {note}.", decision=decision, seat=seat)
-    if len(consult.window(state)) >= cfg["budget"]["per_window"]:
+    if len(consult.window(state, cfg)) >= cfg["budget"]["per_window"]:
         message = (f"{what} needs a consult, but the consult budget for this window is used up. Stop and "
-                   "report your progress to the approver, who can run `agentsitter budget reset`.")
+                   "report your progress to the approver, who can run `agentsitter budget reset`." + consult.rolls(cfg))
         return Outcome(codes.BUDGET_EXHAUSTED, lane, "budget-exhausted", message, decision=decision, seat=seat)
     message = (f"{what} is lane 2 and needs one cross-family consult on record first. Write the question "
                "and its context to a brief file, then run: "
@@ -233,14 +235,74 @@ def _git_hook_covers(match, command, cwd, chdir, strict=False):
     return hooks.installed(lanes.project_root(cwd), match.git_hook)
 
 
+def _merge_left_to_hooks(match, command, cwd, chdir, cfg, env):
+    """True when a `git merge` in owner mode can be left to our hooks.
+
+    git runs no hook on a fast-forward, so the branch it would move is judged here, and
+    nothing on the line may move HEAD to another branch first."""
+    if match.rule_id != "git-merge" or not gitpolicy.owner_mode(cfg, cwd, env):
+        return False
+    for segment in lanes.split_segments(lanes.strip_heredocs(command)):
+        words = _git_words(segment)
+        name, args = gitallow.subcommand(words[1:]) if words else ("", [])
+        if name not in gitallow.BESIDE_A_MERGE and not gitallow.reads_only(name, args):
+            return False
+    words = _git_words(match.segment)
+    if gitallow.merge_problem(words[2:]) or not hooks.installed(lanes.project_root(cwd), "pre-commit"):
+        return False
+    try:
+        if gitpolicy.current_branch_problem(gitscan.Git(cwd=cwd, env=env), cfg["git"]):
+            return False
+    except gitscan.ScanError:
+        return False
+    return _git_hook_covers(replace(match, git_hook="pre-merge-commit"), command, cwd, chdir, True)
+
+
+def _pr_merge_head(match, command, cwd, cfg, env):
+    """The commit a `gh pr merge` in owner mode is pinned to, or None when it stays lane 3."""
+    if (match.rule_id != "gh-publish" or command.strip() != match.segment
+            or not gitpolicy.owner_mode(cfg, cwd, env)):
+        return None
+    # These point gh at another repository, and a supervised builder never merges.
+    if any(env.get(name) for name in ("GH_REPO", "GH_HOST", "AGENTSITTER_SUPERVISE_RUN")):
+        return None
+    sha = prmerge.pinned_head(match.segment)
+    return sha if sha and sha == prmerge.local_head(cwd, env) else None
+
+
+def _pr_merge_outcome(state, cfg, sha, lane, what):
+    """Only an explicit approval of this commit by another model family. There is no fallback."""
+    decision = prmerge.PREFIX + sha
+    if prmerge.approved(consult._receipt_path(state, decision), decision):
+        return Outcome(codes.OK, lane, "pr-merge-approved", f"{what}: another model family approved {sha[:12]}.",
+                       decision=decision, seat="code")
+    attempts = sum(1 for record in consult.since_reset(state) if record.get("decision") == decision)
+    if attempts >= cfg["budget"]["per_decision"] or len(consult.window(state, cfg)) >= cfg["budget"]["per_window"]:
+        return Outcome(codes.BUDGET_EXHAUSTED, lane, "budget-exhausted",
+                       f"{what}: no approving review of {sha[:12]} is on record and the consult budget is used up. "
+                       "Failed or rejecting reviews never unlock a merge. Fix the branch, since a new commit is a new "
+                       "decision, or leave the merge to the approver.", decision=decision, seat="code")
+    return Outcome(codes.CONSULT_REQUIRED, lane, "consult-required",
+                   f"{what} needs an independent review that approves exactly this commit. Write what the pull request "
+                   f"does to a brief file, then run: agentsitter consult --decision {decision} --seat code "
+                   "--brief-file <file> and retry. Only `VERDICT: APPROVE` unlocks it.", decision=decision, seat="code")
+
+
 def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     result = lanes.classify(command, cwd, cfg, env=env)
     chdir = _changes_directory(command)
-    live, deferred_to_git = [], False
+    live, deferred_to_git, merging, pr_head = [], False, False, None
     for match in result.matches:
         if cfg["mode"] == "governed" and match.lane == 3 and match.git_hook and _git_hook_covers(
                 match, command, cwd, chdir, cfg["git"]["autonomous_feature_branch"]):
             deferred_to_git = True
+            continue
+        if _merge_left_to_hooks(match, command, cwd, chdir, cfg, env):
+            deferred_to_git = merging = True
+            continue
+        found = _pr_merge_head(match, command, cwd, cfg, env)
+        if found:
+            pr_head = found
             continue
         live.append(match)
 
@@ -272,8 +334,13 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     elif any(m.lane == 2 for m in live):
         seat = next(m.seat for m in live if m.lane == 2) or "code"
         outcome = consult_outcome(state, cfg, gate.action_digest(action), seat, result.lane, shown)
+    elif pr_head:
+        outcome = _pr_merge_outcome(state, cfg, pr_head, result.lane, shown)
     elif deferred_to_git:
-        if cfg["git"]["autonomous_feature_branch"]:
+        if merging:
+            note = ("our git hooks will decide: a merge commit goes through when it brings in only an allowed "
+                    "remote's default branch; anything else needs an approval bound to the exact content.")
+        elif cfg["git"]["autonomous_feature_branch"]:
             note = ("our git hook will decide: a feature-branch commit, or a non-force push of a feature "
                     "branch to an allowed remote with a clean secret and size scan, goes through; anything "
                     "else needs an approval bound to the exact content.")
@@ -282,8 +349,10 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
         outcome = Outcome(codes.OK, result.lane, "deferred-to-git-hook", f"{shown}: {note}")
     else:
         outcome = Outcome(codes.OK, result.lane, "routine", f"{shown}: routine.")
-    state.append("audit", {"command": redact(command), "lane": result.lane, "status": outcome.status,
-                           "code": outcome.code})
+    record = {"command": redact(command), "lane": result.lane, "status": outcome.status, "code": outcome.code}
+    if outcome.status == "deferred-to-git-hook" and merging or pr_head and outcome.decision:
+        record.update(rule="gh-publish" if pr_head else "git-merge", reason=outcome.message[:500])
+    state.append("audit", record)
     return outcome
 
 

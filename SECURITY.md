@@ -31,8 +31,28 @@ In scope:
 - an approval that works twice, works after it expires, or works for an
   action other than the one that was signed;
 - a way for the governed agent to sign or forge an approval;
-- an advisor wrapper that lets the advisor CLI write files or run commands.
+- an advisor wrapper that lets the advisor CLI write files or run commands;
+- in a repository listed in `git.autonomous_repositories`: a pull request merge that goes
+  through without an approving review of that exact commit, a push that goes through with
+  a scan finding, a merge into a protected branch, or a repository that is not listed
+  being treated as listed.
+
+Fixed in the development version, for every setting. Up to and including 0.2.1 these were
+lane 1 and are now lane 3:
+
+- an option between `gh pr` and `merge` (`gh pr -R o/r merge 1`), and the same in
+  `gh release`, `gh workflow`, `gh secret` and `gh variable`;
+- `gh release new`, which is another name for `gh release create`;
+- a program with its Windows suffix behind a wrapper whose option takes a value
+  (`timeout 30s gh.exe repo delete o/r`), and `gh.exe` in a string that a shell runs.
+
+Known gaps, older than this version and still lane 1:
+
+- `gh release delete-asset`;
+- a program named by its path in a string that a shell runs
+  (`bash -c "/usr/bin/gh pr merge 1"`).
 
 Already documented and not a new report: the limits listed in that section of
 `README.md`, such as commands the classifier does not recognise, and an agent
-that runs without the harness hook.
+that runs without the harness hook. Agentsitter does not check CI before a pull request
+merge. Require the checks with branch protection on the server.

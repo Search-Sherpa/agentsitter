@@ -288,6 +288,31 @@ def _worktree(args, settings, roots):
     return None
 
 
+MERGE_REF = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
+# What else may stand on a line with a merge: nothing here changes which branch HEAD is on.
+BESIDE_A_MERGE = {"fetch", "add", "commit", "push", "merge"}
+
+
+def merge_problem(args):
+    """Why this is not a plain merge of one ref (or its --abort or --continue), or None."""
+    if args in (["--abort"], ["--continue"]):
+        return None
+    refs, rest = [], list(args)
+    while rest:
+        word = rest.pop(0)
+        if word in ("-m", "--message") and rest or word.startswith("--message="):
+            if re.search("[\x22'\u2018-\u201f]", word if "=" in word else rest.pop(0)):
+                return "a quote inside a merge message can split it into options in some shells"
+        elif word.startswith("-"):
+            if word not in ("--no-edit", "--no-ff", "--ff", "-q", "-v"):
+                return f"merge option {word.split('=', 1)[0]} is not in the allowlist"
+        else:
+            refs.append(word)
+    if len(refs) != 1 or not MERGE_REF.fullmatch(refs[0]):
+        return "a merge must name exactly one plain ref"
+    return None
+
+
 def _same_folder(path):
     if os.name == "nt":
         path = re.sub(r"^/([A-Za-z])(?:/|$)", r"\1:/", path)  # as Git Bash writes a drive
@@ -335,7 +360,7 @@ def reads_only(name, args):
     return False
 
 
-def _subcommand(name, args, cfg, roots):
+def _subcommand(name, args, cfg, roots, owner):
     if name in READ_ONLY or name == "reflog" or (name == "stash" and args[:1] in (["list"], ["show"])):
         own = READ_REFUSED_FOR.get(name)
         for word in args:
@@ -356,6 +381,8 @@ def _subcommand(name, args, cfg, roots):
         return _push(args, cfg["git"]["allowed_remotes"])
     if name == "fetch":
         return _fetch(name, args)
+    if name == "merge" and owner():
+        return merge_problem(args)
     # `pull` is not allowed: even `--ff-only` can advance a protected local branch
     # (`git switch main && git pull --ff-only . feat`) without any hook running.
     if name in checks:
@@ -432,8 +459,10 @@ def unwrapped(segment):
     return WRAPPED.sub("", segment)
 
 
-def violation(segment, cfg, roots=tuple):
-    """Why this command segment is not an allowed form while autonomy is on, or None."""
+def violation(segment, cfg, roots=tuple, owner=bool):
+    """Why this command segment is not an allowed form while autonomy is on, or None.
+
+    `owner()` says whether the command runs in a repository that is in owner mode."""
     if not GIT_WORD.search(segment):
         return None
     wrapped, segment = segment, unwrapped(segment)
@@ -466,4 +495,4 @@ def violation(segment, cfg, roots=tuple):
         return "git run through another program, whose arguments cannot be read"
     if any(GLOB.search(word) for word in rest if word.startswith("-")) or _option_globs(segment):
         return "a wildcard that the shell could expand into an option"
-    return _subcommand(name, rest, cfg, roots)
+    return _subcommand(name, rest, cfg, roots, owner)

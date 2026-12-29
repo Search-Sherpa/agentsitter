@@ -74,6 +74,8 @@ class LaunchTest(Supervised):
         self.refused("supervise.builders.grok is not configured", builder="grok")
         with mock.patch.dict(self.env, GIT_DIR=str(self.repo / ".git")):
             self.refused("GIT_DIR is set")
+        with mock.patch.dict(self.env, GIT_INDEX_FILE=""):  # set to nothing is set, as for owner mode
+            self.refused("GIT_INDEX_FILE is set")
 
     def test_a_remote_s_default_branch_is_protected_too(self):
         self.git("update-ref", "refs/remotes/origin/trunk", "HEAD")

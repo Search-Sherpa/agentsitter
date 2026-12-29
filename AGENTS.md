@@ -10,7 +10,7 @@ procedure: exit codes, consults, approvals and autonomous continuation.
 - `agentsitter/`: the package. `lanes.py` classifies commands, `reading.py` names
   the lines that can only read, `enforce.py` decides, `hooks.py` holds the git and agent-harness hooks, `gate.py` handles
   signed approvals, `consult.py` runs advisors, `gitallow.py`, `gitpolicy.py` and
-  `gitscan.py` cover feature-branch git, `auto.py` is autonomous continuation,
+  `gitscan.py` cover feature-branch git, `prmerge.py` reviewed pull request merges, `auto.py` is autonomous continuation,
   `manifest.py` validates the task manifest, `report.py` writes the handoff
   report, `display.py` makes untrusted text safe to show, and `config.py` holds
   the defaults. A supervised run is `supervise.py` (start, resume, clean up),
@@ -85,7 +85,9 @@ for a commit on a feature branch and for a non-force push of one to an allowed
 remote. The waiver never applies to a commit on a detached `HEAD` or one that
 concludes a merge, to a push from a shallow repository or one that would also push
 submodules, or to a push that is not a scan-clean new branch or fast-forward.
-Check with `agentsitter status`. While it is on, use plain forms:
+Check with `agentsitter status`. If it also says owner mode is on for the repository, a
+merge of the remote default branch into a feature branch and a reviewed `gh pr merge` need
+no approval, in the forms that `skill/SKILL.md` gives. While the setting is on, use plain forms:
 
 - read-only commands such as `git status`, `git diff`, `git log`, `git show`;
 - `git add`, `git fetch`, `git checkout -b <new>`, `git switch -c <new>`;
@@ -122,7 +124,7 @@ These still need an approval:
 - git run through another program, such as `bash -c` or `env` (except `rtk proxy`
   and `env -u GITHUB_TOKEN -u GH_TOKEN` before reading or `fetch`). Only the wrappers
   `rtk` and `time` are recognized;
-- a push whose commits fail the secret and file-size scan.
+- a push whose commits fail the secret and file-size scan (in owner mode it is refused).
 
 ## This repository is public
 

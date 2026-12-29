@@ -34,9 +34,6 @@ def stages_and_deletes(case, worktree, name="staged.txt"):
 class CrashTest(ResumeCase):
     """The process dies right before each step that changes something, one step at a time."""
 
-    on_windows_ci = {"test_a_crash_on_the_way_to_parking_part_1", "test_a_crash_on_the_way_to_acceptance",
-                     "test_a_crash_while_the_builder_works"}
-
     def crash_at(self, number, review):
         """Launch, and die before the number-th changing step. Returns what that was, or None."""
         real_git, real_save, self.seen = engine.Engine._git_raw, engine.Engine.save, []
@@ -520,9 +517,6 @@ class SignalTest(ResumeCase):
 
 class ApprovalTest(ResumeCase):
     COMMAND = "make release"
-    on_windows_ci = {"test_a_blocked_command_waits_and_other_tasks_go_on",
-                     "test_a_blocked_commit_is_replayed_exactly_and_its_approval_is_used_up",
-                     "test_missing_expired_and_spent_approvals_are_reported_and_nothing_is_built"}
 
     def setUp(self):
         super().setUp()
@@ -896,8 +890,6 @@ class ApprovalTest(ResumeCase):
 
 
 class RetryTest(ResumeCase):
-    on_windows_ci = {"test_attempts_that_were_never_reviewed_are_not_used_up"}
-
     def test_a_retry_starts_after_the_reviewed_attempts_and_keeps_both_works(self):
         self.sessions, self.reviews = [write("a.txt", "first\n"), write("a.txt", "x\n")], [ESCALATE, ESCALATE]
         self.launch(self.manifest(ONE))
@@ -937,8 +929,6 @@ class RetryTest(ResumeCase):
 
 
 class ChangedByAPersonTest(ResumeCase):
-    on_windows_ci = {"test_a_file_a_person_left_is_not_deleted", "test_cleanup_removes_only_the_worktree"}
-
     def setUp(self):
         super().setUp()
         self.sessions = [write("a.txt"), write("b.txt")]
@@ -1003,14 +993,6 @@ class ChangedByAPersonTest(ResumeCase):
         with self.assertRaisesRegex(runs.RunError, "nothing was removed"):
             supervise.cleanup(self.repo, self.env, self.run_id(), out=self.printed.append)
         self.assertTrue(self.worktree().exists())
-
-
-class WindowsSampleTest(unittest.TestCase):
-    def test_every_name_in_a_sample_is_a_test(self):
-        from . import test_supervise
-        for case in (CrashTest, ApprovalTest, RetryTest, ChangedByAPersonTest, test_supervise.RefuseTest,
-                     test_supervise.InfrastructureTest):
-            self.assertLessEqual(case.on_windows_ci, set(unittest.TestLoader().getTestCaseNames(case)), case)
 
 
 if __name__ == "__main__":

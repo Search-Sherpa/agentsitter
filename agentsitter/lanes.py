@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import config as config_mod
-from . import gitallow, reading
+from . import gitallow, gitpolicy, reading
 
 # A command word must not be glued to a path or another word on its left,
 # and a subcommand must not continue into a longer word on its right.
@@ -31,6 +31,10 @@ VALUE = r"(?:\"[^\"]*\"|'[^']*'|\\.|[^\s\"'\\])+"
 GIT = (B + r"git(?:\.exe)?(?:\s+(?:-[cC]\s*" + VALUE
        + r"|--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix|attr-source)(?:=|\s+)" + VALUE
        + r"|--[\w-]+(?:=\S+)?|-\w+))*\s+")
+# gh takes options in front of a subcommand as well. An option written with `=` has its value,
+# so the word after it is the subcommand. Any other may take the next word.
+GH_OPTIONS = r"(?:-" + VALUE + r"\s+|-" + VALUE.replace(r"[^\s", r"[^=\s") + r"\s+(?!-)" + VALUE + r"\s+)*"
+GH = B + r"gh(?:\.exe)?\s+" + GH_OPTIONS
 URL = re.compile(r"https?://[^\s'\"<>|;&)]+", re.IGNORECASE)
 LOCAL_URL = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:[/?#]|$)", re.IGNORECASE)
 WRITE_VERB = r"['\"]?(?:POST|PUT|PATCH|DELETE)"
@@ -65,7 +69,9 @@ BUILTIN_RULES = [
     {"id": "git-discard", "lane": 3, "category": "deletion",
      "pattern": GIT + r"(?:clean\b.*\s(?:-[a-zA-Z]*f|--force)|rm\b.*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?:\s|$)|branch\b.*\s-D\b|stash\s+(?:drop|clear)\b)"},
     {"id": "gh-publish", "lane": 3, "category": "git",
-     "pattern": B + r"gh\s+(?:pr\s+merge|release\s+(?:create|upload|delete|edit)|repo\s+(?:delete|rename|archive)|workflow\s+run|api\b.*(?:(?:-X|--method)[\s=]*" + WRITE_VERB + r"|\s(?:-[fF]\S*|--(?:field|raw-field|input)\b)))"},
+     "pattern": GH + r"(?:pr\s+" + GH_OPTIONS + r"merge" + E + r"|release\s+" + GH_OPTIONS
+                + r"(?:create|new|upload|delete|edit)" + E + r"|repo\s+" + GH_OPTIONS + r"(?:delete|rename|archive)" + E
+                + r"|workflow\s+" + GH_OPTIONS + r"run" + E + r"|api\b.*(?:(?:-X|--method)[\s=]*" + WRITE_VERB + r"|\s(?:-[fF]\S*|--(?:field|raw-field|input)\b)))"},
     # ---- lane 3: deploy and publish -------------------------------------------
     {"id": "package-publish", "lane": 3, "category": "deploy",
      "pattern": B + r"(?:(?:npm|pnpm|yarn|bun)\s+(?:--?[\w-]+(?:=\S+)?\s+)*(?:npm\s+)?publish|twine\s+upload|poetry\s+publish|uv\s+publish|flit\s+publish|hatch\s+publish|cargo\s+publish|gem\s+push|dotnet\s+nuget\s+push|mvn\s+deploy)" + E},
@@ -94,7 +100,8 @@ BUILTIN_RULES = [
      "pattern": B + r"(?:sendmail|msmtp|mutt|mailx|swaks|mail\s+-s)\b"},
     # ---- lane 3: secrets and privilege ----------------------------------------
     {"id": "secret-store-write", "lane": 3, "category": "secrets",
-     "pattern": B + r"(?:doppler\s+secrets\s+(?:set|delete|upload)|vault\s+(?:kv\s+(?:put|patch|delete|destroy)|write|delete)|op\s+(?:item|vault)\s+(?:create|edit|delete)|aws\s+secretsmanager\s+(?:put|create|delete|update)|gcloud\s+secrets\s+(?:create|delete|versions\s+add)|az\s+keyvault\s+secret\s+(?:set|delete)|kubectl\s+create\s+secret|gh\s+(?:secret|variable)\s+(?:set|delete|remove))"},
+     "pattern": B + r"(?:doppler\s+secrets\s+(?:set|delete|upload)|vault\s+(?:kv\s+(?:put|patch|delete|destroy)|write|delete)|op\s+(?:item|vault)\s+(?:create|edit|delete)|aws\s+secretsmanager\s+(?:put|create|delete|update)|gcloud\s+secrets\s+(?:create|delete|versions\s+add)|az\s+keyvault\s+secret\s+(?:set|delete)|kubectl\s+create\s+secret)"
+                + "|" + GH + r"(?:secret|variable)\s+" + GH_OPTIONS + r"(?:set|delete|remove)" + E},
     {"id": "env-file-write", "lane": 3, "category": "secrets",
      "pattern": r"(?:(?:>>?\|?|\btee\b(?:\s+-\S+)*)\s*['\"]?[^\s'\"]*\.env" + NOT_TEMPLATE + r"(?:\.[\w-]+)*['\"]?(?:\s|$)|" + B + r"(?:cp|mv|sed\s+-i\S*|install|Set-Content|Add-Content|Out-File|sc|ac)\b.*\s['\"]?[^\s'\"]*\.env" + NOT_TEMPLATE + r"(?:\.[\w-]+)*['\"]?(?:\s|$))"},
     {"id": "privilege-elevation", "lane": 3, "category": "secrets",
@@ -354,9 +361,10 @@ def _normalized(segment):
             token = _word(token) if re.search(r"[/\\.]", token) else token
             command_seen = token.lower() not in PREFIX_WORDS and token.lower() != "xargs"
             wrapped = wrapped or not command_seen
-        elif plain and wrapped and re.search(r"[/\\]", token):
+        elif plain and wrapped and (re.search(r"[/\\]", token) or SCRIPT_SUFFIX.search(token)):
             # After a wrapper, its option values hide which word is the command
-            # (env -u NAME /usr/bin/npm publish), so later paths are reduced as well.
+            # (env -u NAME /usr/bin/npm publish), so later paths and program names
+            # with their suffix (env -u NAME npm.cmd publish) are reduced as well.
             token = _word(token)
         out.append(f'"{token}"' if re.search(r"\s", token) else token)
     return " ".join(out)
@@ -642,7 +650,8 @@ def classify(command, cwd, cfg, env=None):
             matches.append(Match("governance-state", 3, "self-protection", segment))
         if autonomous and not reads:
             # After a change of directory the repository is not known from cwd.
-            reason = gitallow.violation(segment, cfg, tuple if chdir_seen else lambda: repository_roots(cwd)) or gitallow.git_dir_write(segment)
+            known = (tuple, bool) if chdir_seen else (lambda: repository_roots(cwd), lambda: gitpolicy.owner_mode(cfg, cwd, env))
+            reason = gitallow.violation(segment, cfg, *known) or gitallow.git_dir_write(segment)
             if reason:
                 matches.append(Match("git-allowlist", 3, "git", segment, reason=reason))
         word, args, piped = _command_and_args(segment)

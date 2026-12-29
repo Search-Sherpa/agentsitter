@@ -14,12 +14,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import codes, config, gate, gitpolicy, lanes, state as state_mod
+from . import codes, config, gate, gitpolicy, gitscan, lanes, state as state_mod
 
 HOOK_NAMES = ("pre-commit", "pre-merge-commit", "pre-push", "pre-rebase")
-# The only hooks the opt-in feature-branch waiver can ever release. A merge commit
-# and a rebase always need a signed approval.
+# The only hooks the opt-in feature-branch waiver can ever release. A rebase always needs
+# a signed approval, and so does a merge commit outside owner mode.
 AUTONOMOUS_HOOKS = ("pre-commit", "pre-push")
+OWNER_HOOKS = AUTONOMOUS_HOOKS + ("pre-merge-commit",)
 MARKER = "agentsitter hook"
 # Releases before 0.2.0 were named agent-babysitter. Their hooks count as ours, so
 # install-hooks replaces them without --force. Trust still needs the exact text.
@@ -207,6 +208,14 @@ def git_action(name, argv, stdin_text):
     raise HookError(f"unknown git hook {name!r}")
 
 
+def _refuse_push(st, reason, advice):
+    """No approval is asked for, so none can carry the push through."""
+    st.append("audit", {"git_hook": "pre-push", "lane": 3, "status": "push-refused", "code": codes.PUSH_REFUSED,
+                        "reason": reason[:500]})
+    print(f"agentsitter: push refused: {reason}.{advice} No approval request was opened.", file=sys.stderr)
+    return codes.PUSH_REFUSED
+
+
 def git_hook(name, argv, stdin_text, cfg, env):
     from . import enforce
 
@@ -231,9 +240,23 @@ def git_hook(name, argv, stdin_text, cfg, env):
         return codes.APPROVAL_REQUIRED
     st = state_mod.for_project(toplevel, env)
     what = f"git {name.replace('pre-', '', 1)} ({action['kind']})"
-    if name in AUTONOMOUS_HOOKS and cfg["git"]["autonomous_feature_branch"]:
-        allowed, reason = gitpolicy.decide(name, argv, stdin_text, cfg)
-        enforce.record_autonomy(st, name, allowed, reason)
+    owner = gitpolicy.owner_mode(cfg)
+    findings = None
+    if name == "pre-push":
+        # Before anything can let the push through, a signed approval included.
+        try:
+            findings = gitpolicy.scan(argv, stdin_text, cfg)
+        except gitscan.ScanError as exc:
+            return _refuse_push(st, f"the secret and size scan could not run: {exc}", "")
+        if findings and owner:
+            return _refuse_push(st, "the pushed commits fail the secret and size scan: " + gitpolicy.shown(findings),
+                                " Take it out of the branch history (a later commit that deletes it is not enough), "
+                                "then push again.")
+        if findings:
+            action["scan_findings"] = findings  # what is signed, and what the approver is shown
+    if name in (OWNER_HOOKS if owner else AUTONOMOUS_HOOKS) and cfg["git"]["autonomous_feature_branch"]:
+        allowed, reason = gitpolicy.decide(name, argv, stdin_text, cfg, findings)
+        enforce.record_autonomy(st, name, allowed, reason, owner)
         if allowed:
             print(f"agentsitter: {what} allowed without a signed approval: {reason}.", file=sys.stderr)
             return codes.OK
@@ -244,6 +267,9 @@ def git_hook(name, argv, stdin_text, cfg, env):
     if outcome.code in (codes.APPROVAL_REQUIRED, codes.APPROVAL_INVALID) and outcome.request_id:
         from . import auto
         auto.record_opened_request(st, cfg, outcome.request_id)
+    if findings:
+        print("agentsitter: the pushed commits fail the secret and size scan: " + gitpolicy.shown(findings),
+              file=sys.stderr)
     print(f"agentsitter: blocked {what} in {action['repo']}.\n{outcome.message}\n"
           "Retry the same git command after approving. A human can bypass their own hooks "
           "with git's --no-verify.", file=sys.stderr)
