@@ -23,6 +23,8 @@ HEADINGS = ["## 1. Completed & Verified", "## 2. Advisor Decisions Logged",
             "## 3. Pending Lane 3 Approvals", "## 4. Skipped / Failed / Escalated"]
 # Assembled, so this file holds nothing a secret scanner would stop.
 GITHUB_TOKEN = "gh" + "p_" + "A1b2C3d4E5" * 4
+KEY_BEGIN = "-----BEGIN " + "PRIVATE KEY-----"
+RSA_KEY_BEGIN = "-----BEGIN RSA " + "PRIVATE KEY-----"
 JWT = "ey" + "JhbGciOiJI" + "." + "eyJzdWIiOiIx" + "." + "c2lnbmF0dXJl"
 
 
@@ -852,8 +854,8 @@ class SanitizeTest(unittest.TestCase):
             '{\\"password\\": \\"ab\\\\\\" hunter2\\"}',
             "curl -4u bob\" smith\":hunter2 x", "curl -u bob\\ smith:hunter2 x", "https://bob:pa'hunter2@host/x",
             "MYSQL_PASS=hunter2", "tool --db-pass hunter2", "AccountKey=hunter2;", "passphrase: hunter2",
-            "-----BEGIN PRIVATE KEY-----\nhunter2\n-----END PRIVATE KEY-----",
-            "-----BEGIN RSA PRIVATE KEY-----\nhunter2",
+            KEY_BEGIN + "\nhunter2\n-----END PRIVATE KEY-----",
+            RSA_KEY_BEGIN + "\nhunter2",
             '{"api_key": "hunter2"}', "DB_PASSWORD='hunter2 x'",
             "https://example.com/?token=hunter2&a=1", "https://example.com/?a=1&sig=hunter2",
             "tool --password hunter2", "tool --api-key=hunter2", "curl -u bob:hunter2 https://example.com/",
@@ -1005,7 +1007,7 @@ class SanitizeTest(unittest.TestCase):
 
     def test_hostile_text_is_handled_quickly(self):
         started = time.monotonic()
-        for piece in ("\x9d", "\x90", "\x9b", "\x1bP", "password=\"", "token=", "-----BEGIN PRIVATE KEY-----",
+        for piece in ("\x9d", "\x90", "\x9b", "\x1bP", "password=\"", "token=", KEY_BEGIN,
                       "\\", "a.", "\x1b[", "\x1b]", "token", "--a", "bearer ",
                       "://", "-u a", "sk-", "eyJaaaaaaaa.", "?key="):
             report.sanitize_display(piece * 200000)
