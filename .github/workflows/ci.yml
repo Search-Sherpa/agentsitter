@@ -60,11 +60,13 @@ jobs:
       - name: Run the tests
         if: runner.os == 'Linux'
         run: python -m unittest discover -s tests -t .
-      # On Windows the usual temporary folder is on the slower of two disks, and some tests wait more
-      # than they work: the other disk and two more workers than processors save a fifth of the time.
-      # macOS keeps its own temporary folder, which it finds by another variable.
+      # Three things save time on Windows. In bash, git is the program itself; in PowerShell it is a
+      # small one that starts the real one, twice the processes. The usual temporary folder is on the
+      # slower of two disks. And some tests wait more than they work, so there are two more workers
+      # than processors. macOS keeps its own temporary folder, which it finds by another variable.
       - name: Run the tests, several at once
         if: runner.os != 'Linux'
+        shell: bash
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
