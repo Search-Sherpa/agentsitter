@@ -171,7 +171,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m tests.parallel", description=__doc__.split("\n")[0])
     parser.add_argument("-s", "--start", default="tests", help="the folder with the tests")
     parser.add_argument("-t", "--top", default=".", help="the folder that the names of the tests start from")
-    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help=f"how many at once, up to {MOST}")
+    # Some tests wait more than they work, so two more workers than processors keep those busy.
+    parser.add_argument("-j", "--jobs", type=int, default=(os.cpu_count() or 1) + 2, help=f"how many at once, up to {MOST}")
     parser.add_argument("--limit", type=float, default=LIMIT, help="seconds that one test may take")
     chosen = parser.parse_args(argv)
     if chosen.jobs < 1:

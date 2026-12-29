@@ -261,6 +261,16 @@ class ParserFailClosedTest(unittest.TestCase):
                     list(gitscan.read_blobs(FakeGit(out), [self.BLOB], sizes))
 
 
+def _pushed(folder):
+    """A repository, and the bare remote that holds its main branch."""
+    repo, remote = helpers.make_repo(folder / "repo"), folder / "remote.git"
+    helpers.git(repo, "branch", "-M", "main")
+    helpers.git(folder, "init", "-q", "--bare", str(remote))
+    helpers.git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    helpers.git(repo, "remote", "add", "origin", str(remote))
+    helpers.git(repo, "push", "-q", "-u", "origin", "main")  # the human, before any hook exists
+
+
 class Fixture(unittest.TestCase):
     """One repository with a bare remote, a pushed main branch and our hooks installed."""
 
@@ -271,13 +281,9 @@ class Fixture(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.key, public = helpers.make_key(self.tmp, "approver_key")
         self.anchor = helpers.trust(self.tmp, public)
-        self.repo = helpers.make_repo(self.tmp / "repo")
-        helpers.git(self.repo, "branch", "-M", "main")
-        self.remote = self.tmp / "remote.git"
-        helpers.git(self.tmp, "init", "-q", "--bare", str(self.remote))
-        helpers.git(self.remote, "symbolic-ref", "HEAD", "refs/heads/main")
-        helpers.git(self.repo, "remote", "add", "origin", str(self.remote))
-        helpers.git(self.repo, "push", "-q", "-u", "origin", "main")  # the human, before any hook exists
+        self.repo, self.remote = self.tmp / "repo", self.tmp / "remote.git"
+        helpers.copy_of(_pushed, self.tmp)
+        helpers.git(self.repo, "remote", "set-url", "origin", str(self.remote))
         self.configure(self.GIT)
         done = self.cli("install-hooks")
         self.assertEqual(done.returncode, codes.OK, done.stderr)
