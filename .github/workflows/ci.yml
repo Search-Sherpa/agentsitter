@@ -9,18 +9,25 @@ permissions:
 
 jobs:
   measure:
-    name: disk, machine ${{ matrix.number }}
+    name: all tests, other disk, 6 workers, ${{ matrix.python }} no. ${{ matrix.number }}
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        number: [1, 2, 3, 4]
+        python: ["3.9", "3.14"]
+        number: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
-      - run: python -m tests.ab
+          python-version: ${{ matrix.python }}
+      - name: Run the tests, several at once
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -m tests.parallel -j 6
+      - name: Install the package
+        run: python -m pip install --no-deps .
