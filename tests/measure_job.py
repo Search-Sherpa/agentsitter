@@ -2,7 +2,6 @@
 import collections, ctypes, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from ctypes import wintypes
 
-from tests.parallel import names_in
 
 
 class Accounting(ctypes.Structure):
