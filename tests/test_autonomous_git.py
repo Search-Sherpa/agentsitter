@@ -267,6 +267,7 @@ def _pushed(folder):
     repo, remote = helpers.make_repo(folder / "repo"), folder / "remote.git"
     helpers.git(repo, "branch", "-M", "main")
     helpers.git(folder, "init", "-q", "--bare", str(remote))
+    helpers.still(remote)
     helpers.git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
     helpers.git(repo, "remote", "add", "origin", str(remote))
     helpers.git(repo, "push", "-q", "-u", "origin", "main")  # the human, before any hook exists
