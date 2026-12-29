@@ -1,42 +1,22 @@
-name: CI
+name: Measure
 
 on:
   push:
-    branches: [main]
-  pull_request:
+    branches: [ci/measure-workers]
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  test:
-    name: ${{ matrix.os }} / Python ${{ matrix.python }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  measure:
+    name: workers ${{ matrix.python }} ${{ matrix.order }}
+    runs-on: windows-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-        include:
-          # 3.9 is the oldest supported version. The setup action has no 3.9 build
-          # for the newest Ubuntu image, so this cell stays on an older one.
-          - os: ubuntu-24.04
-            python: "3.9"
-          # macos-latest is ARM64. The newest 3.9 with an ARM64 build there is an
-          # old patch release; it is kept because 3.9 is the oldest supported version.
-          - os: macos-latest
-            python: "3.9"
-          - os: macos-latest
-            python: "3.14"
-          - os: windows-latest
-            python: "3.9"
-          - os: windows-latest
-            python: "3.14"
+        python: ["3.9", "3.14"]
+        order: ["4 6 4", "6 4 6", "4 8 4"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,38 +24,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Show tool versions
+      - name: Measure
         shell: bash
-        run: |
-          python --version
-          git --version
-          bash --version | head -1
-          ssh -V
-      - name: Say that the private banned-terms list was not applied
-        shell: bash
-        run: |
-          echo "::notice title=Clean-room scan::Private banned-terms list is not available in CI; only the public list was applied."
-      # The same tests both times. Linux runs them the plain way, one after the other. Starting
-      # a process is slow on the other systems, and the tests start over twenty thousand.
-      - name: Run the tests
-        if: runner.os == 'Linux'
-        run: python -m unittest discover -s tests -t .
-      - name: Run the tests, several at once
-        if: runner.os != 'Linux'
-        run: python -m tests.parallel
-      - name: Install the package and check what was installed
-        shell: bash
-        run: |
-          python -m pip install --no-deps .
-          cd "$RUNNER_TEMP"
-          agentsitter --help
-          python - <<'EOF'
-          from pathlib import Path
-          import agentsitter
-          package = Path(agentsitter.__file__).resolve().parent
-          assert "site-packages" in package.parts, f"imported from the checkout: {package}"
-          wanted = {"_runner.sh", "ask-claude.sh", "ask-codex.sh", "ask-gemini.sh", "ask-grok.sh"}
-          found = {path.name for path in (package / "advisors").glob("*.sh")}
-          assert found == wanted, f"advisor wrappers installed: {sorted(found)}"
-          print("installed at", package, "with", len(found), "wrappers")
-          EOF
+        run: for n in ${{ matrix.order }}; do python -m tests.parallel -j "$n" | grep -E "^(Discovered|PROBLEM|FAILED|OK)"; done
