@@ -9,22 +9,33 @@ permissions:
 
 jobs:
   measure:
-    name: all tests ${{ matrix.python }} no. ${{ matrix.number }}
+    name: cost of one process, machine ${{ matrix.number }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.14"]
-        number: [1, 2, 3, 4, 5]
+        number: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Run the tests, several at once
-        run: python -m tests.parallel
-      - name: Install the package
-        run: python -m pip install --no-deps .
+      - name: Look
+        shell: pwsh
+        run: |
+          Get-MpComputerStatus | Format-List AMRunningMode, RealTimeProtectionEnabled, BehaviorMonitorEnabled, OnAccessProtectionEnabled
+          Get-MpPreference | Format-List DisableRealtimeMonitoring, ExclusionPath, ExclusionProcess
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores, NumberOfLogicalProcessors
+          "TEMP $env:TEMP RUNNER_TEMP $env:RUNNER_TEMP"
+          Get-Process | Sort-Object CPU -Descending | Select-Object -First 8 Name, CPU | Format-Table
+      - name: Time
+        shell: pwsh
+        run: |
+          $g = (Get-Command git).Source
+          function Test-Cost($what, $argv) { $t = Measure-Command { 1..150 | ForEach-Object { & $g @argv | Out-Null } }; "{0}: {1:n1} ms" -f $what, ($t.TotalMilliseconds / 150) }
+          foreach ($round in 1, 2) {
+            Test-Cost "git --version" @('--version')
+            Test-Cost "git rev-parse" @('rev-parse', '--absolute-git-dir')
+            Test-Cost "git status" @('status', '--porcelain')
+          }
