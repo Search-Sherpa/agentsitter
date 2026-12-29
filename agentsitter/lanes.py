@@ -620,6 +620,9 @@ def classify(command, cwd, cfg, env=None):
         reads = segment in readers
         if normalized and normalized != segment:
             forms.append(normalized)
+        joined = re.sub(r"\\\r?\n", " ", segment)  # the shell reads a line that ends in a backslash on
+        if joined != segment:
+            forms.append(joined)
         for rule in rules:
             if reads and id(rule) not in own_rules and rule["id"] not in READING_IS_GATED:
                 continue

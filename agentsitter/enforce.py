@@ -297,7 +297,11 @@ def _merges_unseen(segment):
         return True
     # In single quotes a `$` is a GraphQL variable. Anywhere else the shell replaces it.
     # A command in backticks was split off before, which leaves a value that is empty.
-    return bool(re.search(r"\bgraphql\b", segment) and re.search(r"[$`]|=[\x22']?\s*$", re.sub(r"'[^']*'", "''", segment)))
+    seen = re.sub(r"'[^']*'", "''", segment)
+    if re.search(r"\bgraphql\b", segment) and re.search(r"[$`]|=[\x22']?\s*$", seen):
+        return True
+    # An address that is one variable and nothing else can be a merge. A field or header may be one.
+    return bool(re.search(r"\bapi\b.*(?<!-[fFHqt])\s\x22?\$\{?\w*\}?\x22?(?:\s|$)", seen, re.S))
 
 
 def _advisor_only_refusal(live, cwd, cfg, env):

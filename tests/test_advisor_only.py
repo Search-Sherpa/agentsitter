@@ -182,10 +182,12 @@ class AdvisorOnlyTest(unittest.TestCase):
                       "gh api graphql --input body.json", "gh api graphql -F query=@merge.graphql",
                       "gh api --input - graphql", 'gh api graphql -f query="$(cat merge.graphql)"',
                       'gh api graphql -f query="$QUERY"', "gh api graphql -f query=`cat merge.graphql`",
-                      'gh api graphql -f query="`cat merge.graphql`"'):
+                      'gh api graphql -f query="`cat merge.graphql`"', 'gh api -X PUT "$endpoint"',
+                      "gh api ${ENDPOINT} -X PUT", "gh pr \\\n  merge 1 --merge", "gh \\\n pr merge 1"):
             with self.subTest(command=other):
                 self.cli("check", "--", other, code=codes.APPROVE_REFUSED)
-        for reading in ("gh pr view 1", "gh api graphql -f query='query($n: Int!) { viewer { login } }' -F n=1", "gh api repos/o/r/pulls/1"):
+        for reading in ("gh pr view 1", "gh api graphql -f query='query($n: Int!) { viewer { login } }' -F n=1", "gh api repos/o/r/pulls/1",
+                        'gh api -X POST "repos/$REPO/issues/1/comments" -f body="$BODY"', 'gh api -X POST repos/o/r/labels -f "$F"'):
             self.cli("check", "--", reading)
         decision = "pr-merge:" + sha
         for verdict, code in (("VERDICT: CHANGES_REQUESTED", codes.CONSULT_REQUIRED), ("VERDICT: APPROVE", codes.OK)):
