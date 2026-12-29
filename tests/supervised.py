@@ -94,7 +94,9 @@ class Supervised(unittest.TestCase):
         (home / ".claude" / "settings.json").write_text(settings, encoding="utf-8")
         section = {"builder": "claude", "worktree_root": str(self.tmp / "trees"), "backoff_base_seconds": 1,
                    "backoff_cap_seconds": 4, **supervise_settings}
-        chosen = {"git": {"autonomous_feature_branch": True}, "supervise": section}
+        chosen = {"git": {"autonomous_feature_branch": True}, "supervise": section,
+                  "advisor_order": ["codex", "gemini", "claude", "grok"],
+                  "seats": {"claude": {"ux": {"advisor": "gemini"}}}}
         if self.key:
             chosen["approver"] = {"allowed_signers": str(self.tmp / "allowed_signers")}
         self.env = helpers.base_env(self.tmp / "etc", config=config.merge(chosen, self.override), family=None)

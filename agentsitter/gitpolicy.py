@@ -195,6 +195,17 @@ def _updates(stdin_text):
     return updates
 
 
+class Finding(str):
+    """What the scan says about one file. `secret` is False when the file is only too large."""
+    secret = True
+
+
+def _finding(where, found):
+    finding = Finding(f"{where}: {found}")
+    finding.secret = not found.startswith(gitscan.SIZE_LABEL)  # the label comes first, before any path
+    return finding
+
+
 def scan(argv, stdin_text, cfg):
     """What the secret and size scan finds in the commits a push would publish, over all its updates.
 
@@ -204,7 +215,7 @@ def scan(argv, stdin_text, cfg):
     try:
         for local_ref, local_sha, remote_ref, remote_sha in _updates(stdin_text):
             if not gitscan.is_zero(local_sha):  # a deletion publishes nothing
-                found += [f"{local_ref} -> {remote_ref}: {finding}" for finding in
+                found += [_finding(f"{local_ref} -> {remote_ref}", finding) for finding in
                           gitscan.scan_push(git, local_sha, remote_sha, cfg["git"]["max_file_bytes"], url)]
     except gitscan.ScanError:
         raise

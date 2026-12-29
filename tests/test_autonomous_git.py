@@ -1041,6 +1041,10 @@ class FailClosedTest(Fixture):
         allowed, reason = self.decide(self.line())
         self.assertTrue(allowed, reason)
 
+    def test_the_name_of_a_variable_is_not_the_secret_it_holds(self):
+        self.assertEqual(gitscan.content_findings(b'"app_password": "MYSHOP4U_WP_APP_PASS"'), [])
+        self.assertTrue(gitscan.content_findings(b'"app_password": "' + b"Q7ZK2M_9XWPLT4" + b'VBNRC8HD"'))
+
     def test_unchanged_heuristic_line_is_discounted_only_for_a_push(self):
         line = ASSIGNMENT + "\n"
         self.assertEqual(self.commit("a.txt", line).returncode, 0)

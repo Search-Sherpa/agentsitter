@@ -64,7 +64,17 @@ def cmd_consult(args):
     except OSError as exc:
         return _fail(f"cannot read brief file: {exc}", codes.USAGE)
     st = _state(args.cwd)
-    result = consult.consult(st, cfg, os.environ, args.decision, args.seat, brief, cwd, advisor=args.advisor)
+
+    def passed_over(result):
+        if result.status == "failed" and result.stderr:
+            sys.stderr.write(result.stderr if result.stderr.endswith("\n") else result.stderr + "\n")
+        print(f"agentsitter: {result.advisor} gave no verdict ({result.status}); asking the next advisor.",
+              file=sys.stderr, flush=True)
+
+    if args.advisor:
+        result = consult.consult(st, cfg, os.environ, args.decision, args.seat, brief, cwd, advisor=args.advisor)
+    else:
+        result = consult.consult_in_order(st, cfg, os.environ, args.decision, args.seat, brief, cwd, tell=passed_over)
     if result.output:
         sys.stdout.write(result.output if result.output.endswith("\n") else result.output + "\n")
     if result.status == "failed" and result.stderr:
@@ -314,12 +324,9 @@ def cmd_status(args):
     print(f"mode: {cfg['mode']}")
     print(f"builder family: {family}")
     if family in config.FAMILIES:
-        print("Ask one advisor by task. For a second opinion, use a different family.")
-        for seat in config.SEATS:
-            advisor, model, _ = consult.route(cfg, family, seat)
-            label = model or ("model required" if advisor == "gemini" else "CLI default")
-            print(f"  {seat}: {advisor} ({label})")
-        print("If the tiebreak family already answered, choose another listed family with --advisor.")
+        print(f"advisor order: {', '.join(consult.order(cfg, family))} (the next is asked only when one gives no verdict)")
+        for seat, entry in sorted(cfg["seats"].get(family, {}).items()):
+            print(f"  only for {seat}: {entry['advisor']}")
     rolling = "" if budget["window_seconds"] is None else f"; a consult counts for {budget['window_seconds']} seconds"
     print(f"consults this window: {len(consult.window(st, cfg))} of {budget['per_window']} "
           f"(per decision: {budget['per_decision']}{rolling})")
@@ -329,8 +336,10 @@ def cmd_status(args):
     if old:
         print(f"git hooks to reinstall (written by another interpreter or release): {', '.join(old)}")
     if cfg["mode"] == "advisor-only":
-        print("No signed approvals or required consults. Protected operations remain restricted.")
-        print("Git branch checks: " + ("warnings only" if cfg["git"]["autonomous_feature_branch"] else "off"))
+        print("No signed approvals. Lanes are advice. Protected files and terminal-only commands stay refused.")
+        print("Pushes: refused when a secret is found or the scan cannot run; everything else is a warning.")
+        if gitpolicy.owner_mode(cfg, os.getcwd(), os.environ):
+            print("Pull request merges here: another model family must approve the exact commit first.")
         return codes.OK
     for line in _autonomy_status(cfg, root):
         print(line)

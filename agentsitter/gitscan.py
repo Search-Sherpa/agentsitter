@@ -220,6 +220,7 @@ PLACEHOLDER_STARTS = ("your", "example", "changeme", "change_me", "change-me", "
                       "replace", "sample", "redacted", "insert", "todo", "fixme")
 MIN_ENTROPY = 3.5
 IDENTIFIER = re.compile(r"^[a-z]+(?:[_.-][a-z0-9]+){2,}$")
+VARIABLE_NAME = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){2,}$")
 
 
 def entropy(text):
@@ -243,9 +244,12 @@ def high_entropy_value(raw):
         return False
     if IDENTIFIER.match(text):
         return False  # snake_case or kebab-case words, not a generated token
+    if VARIABLE_NAME.match(text):
+        return False  # the name of an environment variable that holds the secret, not the secret
     return entropy(text) >= MIN_ENTROPY
 
 
+SIZE_LABEL = "file over "
 ENTROPY_LABEL = "high-entropy value assigned to a secret-like name"
 
 
@@ -373,7 +377,7 @@ def _scan_commits(git, commits, max_file_bytes, *, push=False):
     for blob in blobs:
         path, commit, _ = origins[blob][0]
         if sizes[blob] > max_file_bytes:
-            findings.append(f"file over {max_file_bytes} bytes ({sizes[blob]}): {path} (commit {commit[:12]})")
+            findings.append(f"{SIZE_LABEL}{max_file_bytes} bytes ({sizes[blob]}): {path} (commit {commit[:12]})")
         else:
             small.append(blob)
     for blob, data in read_blobs(git, small, sizes):

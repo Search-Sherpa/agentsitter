@@ -32,7 +32,8 @@ DEFAULTS = {
     # AGENTSITTER_HOST_FAMILY; unknown means every consult fails closed.
     "host_family": None,
     # Environment variables that prove which family is running, when present.
-    "family_markers": {"CLAUDECODE": "claude", "GEMINI_CLI": "gemini", "CODEX_THREAD_ID": "codex"},
+    "family_markers": {"CLAUDECODE": "claude", "GEMINI_CLI": "gemini", "CODEX_THREAD_ID": "codex",
+                       "ANTIGRAVITY_CONVERSATION_ID": "gemini"},
     # A consult counts against `per_window` for `window_seconds`, or until the approver resets the
     # budget when that is null. Attempts at one decision always count until a reset.
     "budget": {"per_decision": 2, "per_window": 6, "window_seconds": None},
@@ -43,34 +44,12 @@ DEFAULTS = {
         "codex": {"model": None, "timeout": 600},
         "grok": {"model": None, "timeout": 900},
     },
-    # seats[builder family][seat] -> which advisor family answers.
-    # A seat may also carry its own "model" and "timeout".
-    "seats": {
-        "claude": {
-            "architecture": {"advisor": "gemini"},
-            "ux": {"advisor": "gemini"},
-            "code": {"advisor": "codex"},
-            "tiebreak": {"advisor": "grok"},
-        },
-        "gemini": {
-            "architecture": {"advisor": "claude"},
-            "ux": {"advisor": "claude"},
-            "code": {"advisor": "codex"},
-            "tiebreak": {"advisor": "grok"},
-        },
-        "codex": {
-            "architecture": {"advisor": "claude"},
-            "ux": {"advisor": "gemini"},
-            "code": {"advisor": "grok"},
-            "tiebreak": {"advisor": "gemini"},
-        },
-        "grok": {
-            "architecture": {"advisor": "claude"},
-            "ux": {"advisor": "gemini"},
-            "code": {"advisor": "codex"},
-            "tiebreak": {"advisor": "gemini"},
-        },
-    },
+    # The one advisor order, for every builder and every seat. The builder's own family is
+    # skipped. The first one is asked; the next only when it gives no verdict.
+    "advisor_order": ["grok", "gemini", "claude", "codex"],
+    # seats[builder family][seat] -> one advisor instead of the order, for that seat only.
+    # An entry may also carry its own "model" and "timeout".
+    "seats": {},
     # Directory names that count as disposable anywhere below the project root.
     "scratch_dirs": [
         "scratch", "tmp", ".tmp", "temp", "node_modules", "dist", "build", "out",
@@ -363,6 +342,10 @@ def validate(cfg):
         raise ConfigError(f"budget.window_seconds must be null or an integer between 1 and {MAX_WINDOW_SECONDS}")
     if not isinstance(cfg["approval"].get("ttl_seconds"), int) or cfg["approval"]["ttl_seconds"] < 1:
         raise ConfigError("approval.ttl_seconds must be a positive integer")
+    order = cfg["advisor_order"]
+    if not isinstance(order, list) or not all(isinstance(family, str) for family in order) \
+            or len(set(order)) != len(order) or not set(order) <= set(FAMILIES) or len(order) < 2:
+        raise ConfigError(f"advisor_order must list at least two of {', '.join(FAMILIES)}, each once")
     for builder, seats in cfg["seats"].items():
         if builder not in FAMILIES:
             raise ConfigError(f"seats names unknown builder family {builder!r}")

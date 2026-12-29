@@ -125,7 +125,7 @@ BUILTIN_RULES = [
     # in this package reads them by default, so STEERING_VAR leaves them out.
     # Unsetting stays gated for every name: only the first name after `unset` is read.
     {"id": "governance-env", "lane": 3, "category": "self-protection",
-     "pattern": r"(?:^|[\s;&|(])(?:export\s+|set\s+)?(?:" + STEERING_VAR + r"|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI|CODEX_THREAD_ID)\s*=|\$env:(?:" + STEERING_VAR + r"|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI|CODEX_THREAD_ID)\s*=|\b(?:unset|env\s+-u)\s+(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|CLAUDECODE|GEMINI_CLI|CODEX_THREAD_ID)\b"},
+     "pattern": r"(?:^|[\s;&|(])(?:export\s+|set\s+)?(?:" + STEERING_VAR + r"|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI|CODEX_THREAD_ID|ANTIGRAVITY_CONVERSATION_ID)\s*=|\$env:(?:" + STEERING_VAR + r"|ADVISOR_DEPTH|ASK_\w+|CLAUDECODE|GEMINI_CLI|CODEX_THREAD_ID|ANTIGRAVITY_CONVERSATION_ID)\s*=|\b(?:unset|env\s+-u)\s+(?:(?:AGENTSITTER|BABYSITTER)_\w+|ADVISOR_DEPTH|CLAUDECODE|GEMINI_CLI|CODEX_THREAD_ID|ANTIGRAVITY_CONVERSATION_ID)\b"},
     {"id": "governance-files", "lane": 3, "category": "self-protection",
      "pattern": r"core\.hooksPath|\.git[/\\]hooks|allowed_signers|(?:\.config|\.local[/\\]state)[/\\](?:agentsitter|agent-babysitter)"},
     # ---- lane 2: decisions worth a second opinion -------------------------------

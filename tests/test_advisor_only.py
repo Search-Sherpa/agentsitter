@@ -1,12 +1,16 @@
 """Personal mode uses a temporary home and real Git hooks."""
 
+import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from agentsitter import codes, config, state
+from agentsitter import codes, config, consult, hooks, state
 from . import helpers
 
 
@@ -45,8 +49,8 @@ class AdvisorOnlyTest(unittest.TestCase):
 
     def test_routes_and_nonblocking_checks(self):
         status = self.cli("status")
-        for label in ("mode: advisor-only", "builder family: codex", "architecture: claude",
-                      "ux: gemini", "code: grok", "tiebreak: gemini", "warnings only"):
+        for label in ("mode: advisor-only", "builder family: codex", "advisor order: grok, gemini, claude",
+                      "refused when a secret is found"):
             self.assertIn(label, status)
         for command in ("git push origin feat", "npm install dep", "npm publish"):
             outcome = json.loads(self.cli("check", "--json", "--", command))
@@ -73,20 +77,80 @@ class AdvisorOnlyTest(unittest.TestCase):
         args = ("consult", "--seat", "architecture", "--decision", "one", "--brief-file", str(brief))
         self.cli(*args, "--advisor", "codex", code=codes.SELF_FAMILY)
         self.assertIn("VERDICT", self.cli(*args))
-        self.assertEqual((self.home / "calls").read_text().split(), ["claude"])
+        self.assertEqual((self.home / "calls").read_text().split(), ["claude"])  # grok has no login here
 
-    def test_real_push_warning_does_not_create_a_request(self):
+    def pushing(self):
         remote = self.home / "remote.git"
         helpers.git(self.home, "init", "-q", "--bare", str(remote))
         helpers.git(self.repo, "remote", "add", "origin", str(remote))
         helpers.git(self.repo, "checkout", "-qb", "topic")
         self.cli("install-hooks")
-        (self.repo / "fixture").write_text("token: " + "AbCdEfGhIj1234567890xyz", encoding="utf-8")
-        helpers.git(self.repo, "add", "fixture")
+        return remote
+
+    def commit(self, name, text):
+        (self.repo / name).write_text(text, encoding="utf-8")
+        helpers.git(self.repo, "add", name)
         helpers.git(self.repo, "commit", "-qm", "change", env=self.env)
-        result = helpers.git(self.repo, "push", "origin", "topic", env=self.env)
-        self.assertIn("advisor-only warning", result.stderr)
-        self.assertIn("high-entropy", result.stderr)
-        self.assertNotIn("AbCdEfGhIj", result.stderr)
-        self.assertEqual(self.st.records("audit")[-1]["status"], "advisor-only")
+
+    def push(self, *args):
+        return subprocess.run(["git", "push", *(args or ("origin", "topic"))], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True)
+
+    def test_a_secret_is_still_refused_and_never_repeated(self):
+        self.pushing()
+        value = "AbCdEfGhIj1" + "234567890xyz"
+        for name, text in (("a", "password: " + value), ("b", "s=" + "AKIA" + "ABCDEFGHIJKLMNOP"), (".env", "A=1")):
+            with self.subTest(name=name):
+                self.commit(name, text)
+                result = self.push()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("may hold a secret", result.stderr)
+                self.assertNotIn(value, result.stderr)
+                self.assertEqual(self.st.records("audit")[-1]["status"], "push-refused")
+                helpers.git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+        self.assertFalse((self.st.root / "approvals").exists())
+
+    def test_a_secret_is_refused_with_the_branch_checks_off_too(self):
+        self.path.write_text(json.dumps({"mode": "advisor-only"}), encoding="utf-8")
+        self.pushing()
+        self.commit("a", "password: " + "AbCdEfGhIj1" + "234567890xyz")
+        self.assertIn("may hold a secret", self.push().stderr)
+
+    def test_a_push_that_cannot_be_scanned_is_refused(self):
+        self.pushing()
+        cfg = config.load(self.env)
+        with mock.patch.object(hooks.gitpolicy, "scan", side_effect=hooks.gitscan.ScanError("no answer")), \
+                mock.patch.object(sys, "stderr", io.StringIO()) as said:
+            self.assertEqual(hooks.git_hook("pre-push", ["origin", "x"], "a b c d\n", cfg, self.env), codes.PUSH_REFUSED)
+        self.assertIn("could not run", said.getvalue())
+
+    def test_a_large_file_and_a_protected_branch_only_warn(self):
+        settings = json.loads(self.path.read_text(encoding="utf-8"))
+        settings["git"]["max_file_bytes"] = 100
+        self.path.write_text(json.dumps(settings), encoding="utf-8")
+        remote = self.pushing()
+        self.commit("video", "x" * 200)
+        for target in ("topic", "topic:main"):
+            result = self.push("origin", target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("advisor-only warning", result.stderr)
+        self.assertEqual(helpers.git(remote, "rev-parse", "main").stdout, helpers.git(self.repo, "rev-parse", "HEAD").stdout)
+        self.assertFalse((self.st.root / "approvals").exists())
+
+    def test_a_merge_in_an_owner_repository_still_needs_another_familys_approval(self):
+        settings = json.loads(self.path.read_text(encoding="utf-8"))
+        settings["git"]["autonomous_repositories"] = [str(self.repo)]
+        self.path.write_text(json.dumps(settings), encoding="utf-8")
+        sha = helpers.git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        merge = f"gh pr merge 1 --merge --match-head-commit {sha}"
+        self.cli("check", "--", merge, code=codes.CONSULT_REQUIRED)
+        for other in ("gh pr merge 1 --merge", f"{merge} --admin", "gh pr merge 1 --auto",
+                      "gh api -X PUT repos/o/r/pulls/1/merge", f"cd . && {merge}"):
+            with self.subTest(command=other):
+                self.cli("check", "--", other, code=codes.APPROVE_REFUSED)
+        decision = "pr-merge:" + sha
+        for verdict, code in (("VERDICT: CHANGES_REQUESTED", codes.CONSULT_REQUIRED), ("VERDICT: APPROVE", codes.OK)):
+            consult._write_receipt(consult._receipt_path(self.st, decision), {
+                "decision": decision, "advisor": "grok", "builder": "codex", "verdict": verdict})
+            self.cli("check", "--", merge, code=code)
         self.assertFalse((self.st.root / "approvals").exists())

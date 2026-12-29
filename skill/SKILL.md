@@ -5,14 +5,24 @@ description: How to work under agentsitter governance - keep building, consult a
 
 # Working under agentsitter
 
-Run `agentsitter status` first. If it reports `advisor-only`, choose a seat
-from the displayed routes. Start with one advisor for architecture, user
-experience (`ux`) or code review. Use `agentsitter consult --seat <seat>
---decision <id> --brief-file <file>` when helpful. If still undecided, use
-`tiebreak` with a different family, using `--advisor` if the route repeats.
-Verify the advice. If a consult is unavailable, continue with local evidence.
-Never send a signature request in this mode. Respect protected refusals,
-inspect Git warnings, and follow the project's own permission rules.
+Run `agentsitter status` first. It prints the mode and the advisor order for your
+session. That order is the only one: do not pick an advisor by habit or from another file.
+
+If the mode is `advisor-only`:
+
+- Decide routine, reversible work yourself. For a decision you would otherwise bring to the
+  owner (design, product, architecture, code review), write a short brief and run
+  `agentsitter consult --seat <seat> --decision <id> --brief-file <file>`. It asks the
+  advisors in order until one gives a verdict. Check the answer against the files, decide,
+  log one line and keep going.
+- Add `--advisor <family>` only when a task names that reviewer or a second opinion is needed.
+- A verdict that rejects is an answer. Fix what it names; do not ask someone else instead.
+- If no advisor answers, continue with local evidence. A merge review is the exception: no
+  approval, no merge.
+- Never ask for a signature: this mode has none. A refused push names what it found. Take it
+  out of the branch history, then push again. Never use `--no-verify`.
+- Warnings are not permission. Live sites, spending, messages to people and deletions stay
+  with the owner under the project's own rules, whatever agentsitter or an advisor says.
 
 The procedure below applies in governed mode.
 

@@ -112,7 +112,7 @@ class Lane2NeedsOneCrossFamilyConsult(Governed):
         consulted = self.consult_for("npm install left-pad")
         self.assertEqual(consulted.returncode, codes.OK, consulted.stderr)
         # Builder is claude, the seat is architecture: the gemini CLI (agy) answers.
-        self.assertEqual(self.advisor_calls(), ["agy"])
+        self.assertEqual(self.advisor_calls(), ["grok"])
 
         ran = self.cli("run", "--", "npm", "install", "left-pad")
         self.assertEqual(ran.returncode, codes.OK, ran.stderr)

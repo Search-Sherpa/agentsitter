@@ -18,38 +18,47 @@ Python package plus four shell wrappers for advisor CLIs. It is meant to let an
 agent keep working on its own while the decisions that matter still reach a
 second model or a person.
 
-## Advisor-only mode for personal use
+## Advisor-only mode
 
-Run `agentsitter status` to see your builder family and configured advisors.
-Start with one seat. Choose `architecture` for design decisions, `ux` for the
-user experience or `code` for implementation review. If the answer leaves a
-decision open, use `tiebreak`. When that points to the same advisor, choose a
-different family with `--advisor`. Status only reads settings. It makes no
-model calls and does not verify logins.
+In this mode other models answer the decisions, and nothing waits for a signature. An
+agent asks for advice, checks it against the files, and keeps working.
 
 ```sh
 agentsitter consult --seat architecture --decision storage --brief-file question.md
 ```
 
-To use just the advisors, install this version first. In your own
-`~/.config/agentsitter/config.json`, add the top-level field
-`"mode": "advisor-only"`. Keep existing advisor settings. Run
-`agentsitter status` from the project and check that the hooks use the same
-installation. To restore enforcement, set `"mode": "governed"` or remove the
-field. Finish supervised runs and turn off active continuation before switching.
+**One order for every agent.** `advisor_order` in the config (default `grok`, `gemini`,
+`claude`, `codex`) says who is asked, whichever agent is asking and whatever the seat.
+The asking agent's own family is skipped. The next advisor is asked only when one fails or
+gives no verdict. A verdict ends the turn, also one that rejects, so nobody can go on
+asking until someone agrees. `agentsitter status` prints the order for the current
+session. To put a question to one family, name it with `--advisor`.
 
-**This setting affects every project using that user config.** In advisor-only
-mode, Git hooks allow pushes, protected branches, merges and rebases. If
-`git.autonomous_feature_branch` is enabled, its checks only warn, even on
-possible secrets. Shell actions such as publishing or deleting files can run
-without signatures. Existing project rules and host permissions still apply.
-Agentsitter refuses protected edits, self-protection matches and terminal-only
-agent actions without creating requests. Existing signatures stay unused.
-Checks and checkpoints give advice. The stop hook allows the session to end.
-Explicit consults still enforce family separation and budget limits. Only a
-person at a terminal can reset the budget. Supervised runs require governed mode.
+To turn the mode on, install this version first. In your own
+`~/.config/agentsitter/config.json`, add the top-level field `"mode": "advisor-only"`.
+Run `agentsitter status` from the project and check that no hook needs reinstalling. To
+go back, set `"mode": "governed"` or remove the field. Finish supervised runs and turn off
+active continuation before switching. The setting affects every project that uses that
+config.
 
-The remaining instructions describe governed mode unless stated otherwise.
+What is still refused:
+
+- a push whose commits may hold a secret (a credential format, a sensitive file name, or a
+  new generated-looking value under a secret-like name), and a push that cannot be scanned.
+  This holds with `git.autonomous_feature_branch` on or off;
+- in a repository in owner mode, `gh pr merge` until another model family has approved the
+  exact commit, and every form of it that does not name that commit;
+- edits to protected files, actions against agentsitter itself, and the commands that
+  belong to a person's own terminal.
+
+What only warns or runs: files over `git.max_file_bytes`, pushes to a protected branch,
+force pushes, rebases, publishing, deploying and deleting. **Agentsitter does not guard
+those in this mode.** Keep branch protection on at the remote, and keep your own rules for
+what an agent may publish. Lanes, checks and checkpoints are advice, and the stop hook lets
+the session end. Budgets still apply, and only a person at a terminal can reset them.
+Supervised runs need governed mode.
+
+The rest of this document describes governed mode unless it says otherwise.
 
 ## The three lanes
 
@@ -696,7 +705,7 @@ of yours in any of its worktrees looks like tampering and halts the run.
 
 | Command | What it does |
 |---|---|
-| `agentsitter consult --decision ID --seat SEAT --brief-file FILE [--advisor FAMILY] [--cwd DIR]` | Run one consult. The seat (`architecture`, `ux`, `code`, `tiebreak`) picks the advisor family from the routing table; `--advisor` overrides it but can never name the builder's own family. The advisor starts at the top of the checkout that holds `--cwd` (default: the current directory) and may read it; outside a repository that is the directory itself. A reply with a `VERDICT:` line is put on record. |
+| `agentsitter consult --decision ID --seat SEAT --brief-file FILE [--advisor FAMILY] [--cwd DIR]` | Run one consult. The advisors in `advisor_order` are asked in turn until one gives a verdict. The seat (`architecture`, `ux`, `code`, `tiebreak`) says what kind of question it is and can have an advisor of its own in the config. `--advisor` asks one family only, never the builder's own. The advisor starts at the top of the checkout that holds `--cwd` (default: the current directory) and may read it; outside a repository that is the directory itself. A reply with a `VERDICT:` line is put on record. |
 | `agentsitter classify -- CMD...` | Print the lane of a command and the rules it matched. Changes nothing. |
 | `agentsitter check [--json] -- CMD...` | Say whether a command may run now and what to do if not. Opens an approval request for lane 3. Does not use up an approval. |
 | `agentsitter run -- CMD...` | Run the command with bash only if its lane allows it now. Uses up the approval it relies on, after checking that bash starts, so a broken bash path does not cost an approval. Exits with the command's own code when it runs. One argument after `--` is a shell command line, taken as written (`agentsitter run -- "make build && make test"`). Several arguments are separate words and stay separate, except a bare operator such as `&&`. The same holds for `classify` and `check`. |
@@ -794,14 +803,15 @@ working tree all day. Unknown top-level keys are an error.
 | `approval.namespace` | `"agentsitter"` | The `ssh-keygen -Y` namespace. Must match `namespaces=` in the allowed-signers line. |
 | `approval.ttl_seconds` | `900` | How long a signed approval stays valid. |
 | `host_family` | `null` | The builder family when `AGENTSITTER_HOST_FAMILY` is not set. |
-| `mode` | `"governed"` | Set `"advisor-only"` only in the standard user config to make consultations optional and remove signature requests. |
-| `family_markers` | `{"CLAUDECODE": "claude", "GEMINI_CLI": "gemini", "CODEX_THREAD_ID": "codex"}` | Environment variables that identify the running family. A declared family that contradicts a marker fails closed. |
-| `budget.per_decision` | `2` | Consult attempts allowed per decision, until the approver resets the budget. |
+| `mode` | `"governed"` | `"advisor-only"` removes signature requests, see [Advisor-only mode](#advisor-only-mode). Accepted only in the standard user config. |
+| `family_markers` | `{"CLAUDECODE": "claude", "GEMINI_CLI": "gemini", "CODEX_THREAD_ID": "codex", "ANTIGRAVITY_CONVERSATION_ID": "gemini"}` | Environment variables that identify the running family. A declared family that contradicts a marker fails closed. |
+| `budget.per_decision` | `2` | Consult attempts allowed per decision (one pass down `advisor_order` is one attempt), until the approver resets the budget. |
 | `budget.per_window` | `6` | Consults allowed until the approver resets the budget, or within `budget.window_seconds`. |
 | `budget.window_seconds` | `null` | With a whole number from 1 to 31536000 (a year) the window rolls: a consult counts against `budget.per_window` only for that many seconds (`86400` is one day). Attempts at one decision do not roll: waiting gives no new ones, only a reset does. |
 | `advisors.<family>.model` | `null` | Model passed to that advisor's CLI. `null` uses the CLI's default, except that the Gemini wrapper requires a `gemini-*` model. |
 | `advisors.<family>.timeout` | 180, 360, 600, 900 | Seconds for claude, gemini, codex and grok. |
-| `seats.<builder>.<seat>.advisor` | see `config.py` | Which family answers each seat for each builder. Routing a builder to its own family is an error. |
+| `advisor_order` | `["grok", "gemini", "claude", "codex"]` | Who is asked, in turn, for every builder and seat. The builder's own family is skipped. A supervised run asks only the first. |
+| `seats.<builder>.<seat>.advisor` | unset | One family for this seat instead of the order. Routing a builder to its own family is an error. |
 | `seats.<builder>.<seat>.model`, `.timeout` | unset | Optional per-seat overrides of the advisor's model and timeout. |
 | `scratch_dirs` | `scratch`, `tmp`, `build`, `dist`, `node_modules`, ... | Directory names whose contents are disposable anywhere below the project root. |
 | `scratch_roots` | the system temp directory | Absolute directories whose contents are disposable. |

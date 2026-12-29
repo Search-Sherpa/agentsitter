@@ -18,6 +18,8 @@ from pathlib import Path
 
 from . import codes, consult, gate, gitallow, gitpolicy, gitscan, hooks, lanes, prmerge
 
+# Every way gh has to merge a pull request: the command, the REST path and the GraphQL calls.
+PR_MERGE = re.compile(r"\bpr\b.*\bmerge\b|/merge\b|PullRequestAutoMerge|mergePullRequest|enqueuePullRequest", re.I | re.S)
 RUN_PREFIX = re.compile(
     # agent-babysitter and babysitter are the pre-0.2.0 names.
     r"""^\s*(?:(?:agentsitter|(?:agent-)?babysitter)(?:\.exe)?|(?:"[^"]*python[^"]*"|'[^']*python[^']*'|\S*python\S*)\s+-m\s+(?:agentsitter|agent_babysitter))\s+run\s+--(?:\s+|$)""",
@@ -276,8 +278,7 @@ def _pr_merge_outcome(state, cfg, sha, lane, what):
     if prmerge.approved(consult._receipt_path(state, decision), decision):
         return Outcome(codes.OK, lane, "pr-merge-approved", f"{what}: another model family approved {sha[:12]}.",
                        decision=decision, seat="code")
-    attempts = sum(1 for record in consult.since_reset(state) if record.get("decision") == decision)
-    if attempts >= cfg["budget"]["per_decision"] or len(consult.window(state, cfg)) >= cfg["budget"]["per_window"]:
+    if len(consult.attempts(state, decision)) >= cfg["budget"]["per_decision"] or len(consult.window(state, cfg)) >= cfg["budget"]["per_window"]:
         return Outcome(codes.BUDGET_EXHAUSTED, lane, "budget-exhausted",
                        f"{what}: no approving review of {sha[:12]} is on record and the consult budget is used up. "
                        "Failed or rejecting reviews never unlock a merge. Fix the branch, since a new commit is a new "
@@ -312,10 +313,19 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
         outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "terminal-only",
                           f"{shown} can only be run by the approver in their own terminal; "
                           "refusing without opening an approval request.")
+    elif cfg["mode"] == "advisor-only" and pr_head:
+        outcome = _pr_merge_outcome(state, cfg, pr_head, result.lane, shown)
     elif cfg["mode"] == "advisor-only":
         if any(m.category == "self-protection" or m.rule_id == "env-file-write" for m in live):
             outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "protected",
                               "Protected operation refused. Advisor-only mode has no approval queue.")
+        elif any(m.rule_id == "gh-publish" and PR_MERGE.search(m.segment) for m in live) \
+                and gitpolicy.owner_mode(cfg, cwd, env):
+            # The pinned form is judged above. Any other would merge a commit that nobody reviewed.
+            outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "pr-merge-form",
+                              f"{shown} is refused. With the pull request's head commit checked out and pushed, run "
+                              "`agentsitter consult --decision pr-merge:<sha> --seat code --brief-file <file>`, then "
+                              "`gh pr merge <number> --merge --match-head-commit <sha>` alone on its line.")
         else:
             seat = result.seat if any(m.lane == 2 for m in live) else ""
             outcome = Outcome(codes.OK, result.lane, "advisor-only",

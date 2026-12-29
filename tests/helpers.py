@@ -86,7 +86,8 @@ def base_env(tmp, config=None, family="claude", stub_mode="verdict"):
     tmp = Path(tmp)
     env = dict(os.environ)
     for name in list(env):
-        if name.startswith("AGENTSITTER_") or name in ("ADVISOR_DEPTH", "CLAUDECODE", "GEMINI_CLI", "CODEX_THREAD_ID"):
+        if name.startswith("AGENTSITTER_") or name in ("ADVISOR_DEPTH", "CLAUDECODE", "GEMINI_CLI", "CODEX_THREAD_ID",
+                                                       "ANTIGRAVITY_CONVERSATION_ID"):
             del env[name]
     config_file = tmp / "config.json"
     config_file.write_text(json.dumps(config or {}), encoding="utf-8")

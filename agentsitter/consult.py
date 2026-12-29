@@ -1,7 +1,7 @@
 """Lane 2: one consult with an advisor CLI from a different model family.
 
 The builder's family is established first and fails closed. The advisor comes
-from the seat routing table and can never be the builder's own family. Every
+from the advisor order and can never be the builder's own family. Every
 attempt is logged; a verdict also leaves a receipt, which is what counts as
 "a consult on record". The budget is checked before anything runs.
 """
@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import codes, lanes, prmerge
-from .config import FAMILIES
+from .config import FAMILIES, SEATS
 
 ADVISORS_DIR = Path(__file__).resolve().parent / "advisors"
 WRAPPERS = {"claude": "ask-claude.sh", "gemini": "ask-gemini.sh", "codex": "ask-codex.sh", "grok": "ask-grok.sh"}
@@ -87,13 +87,17 @@ def host_family(cfg, env):
     raise ConsultError("builder family unknown; set AGENTSITTER_HOST_FAMILY", codes.FAMILY_UNKNOWN)
 
 
+def order(cfg, builder):
+    """The advisor families to ask, in turn. Never the builder's own."""
+    return [family for family in cfg["advisor_order"] if family != builder]
+
+
 def route(cfg, builder, seat):
     """(advisor, model, timeout) for this builder and seat."""
-    try:
-        entry = cfg["seats"][builder][seat]
-    except KeyError:
-        raise ConsultError(f"no advisor routed for builder {builder!r}, seat {seat!r}", codes.USAGE) from None
-    advisor = entry["advisor"]
+    if seat not in SEATS:
+        raise ConsultError(f"unknown seat {seat!r}; expected one of {', '.join(SEATS)}", codes.USAGE)
+    entry = cfg["seats"].get(builder, {}).get(seat, {})
+    advisor = entry.get("advisor") or order(cfg, builder)[0]
     base = cfg["advisors"].get(advisor, {})
     model = entry.get("model", base.get("model"))
     timeout = entry.get("timeout", base.get("timeout"))
@@ -106,6 +110,12 @@ def since_reset(state):
     resets = state.records("budget-resets")
     start = resets[-1].get("consults_before", 0) if resets else 0
     return consults[start:]
+
+
+def attempts(state, decision):
+    """The records of this decision since the reset that count as an attempt at it. One pass
+    down the advisor order is one attempt, however many advisors gave no verdict."""
+    return [r for r in since_reset(state) if r.get("decision") == decision and not r.get("follows")]
 
 
 def window(state, cfg):
@@ -132,7 +142,7 @@ def has_cover(state, cfg, decision):
     """(covered, reason): a verdict is on record, or the consult budget for it failed out."""
     if _receipt_path(state, decision).is_file():
         return True, "a consult verdict is on record"
-    failed = [r for r in since_reset(state) if r.get("decision") == decision and r.get("status") != "verdict"]
+    failed = [r for r in attempts(state, decision) if r.get("status") != "verdict"]
     if len(failed) >= cfg["budget"]["per_decision"]:
         return True, f"{len(failed)} consult attempts failed; the builder decides and that is logged"
     return False, "no consult on record for this decision"
@@ -180,8 +190,34 @@ def _write_receipt(path, receipt):
         raise
 
 
-def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_wrapper):
-    """Ask one advisor and put the answer on record. `run` starts the wrapper, as `_run_wrapper` does."""
+def consult_in_order(state, cfg, env, decision, seat, brief, cwd, tell=lambda result: None, run=_run_wrapper):
+    """Ask the advisors in their order until one gives a verdict, whatever that verdict is.
+
+    Only a failed or silent advisor is passed over: a verdict that rejects ends the turn, so
+    nobody can go on asking until someone agrees. A seat with an advisor of its own in the
+    config has just that one. `tell` gets each result that was passed over.
+    """
+    builder = host_family(cfg, env)
+    if cfg["seats"].get(builder, {}).get(seat, {}).get("advisor"):
+        return consult(state, cfg, env, decision, seat, brief, cwd, run=run)
+    families, before = order(cfg, builder), None
+    for family in families:
+        try:
+            result = consult(state, cfg, env, decision, seat, brief, cwd, advisor=family, run=run, follows=before)
+        except ConsultError as exc:
+            # The window filled up on the way down: what was asked is on record, so say how it ended.
+            if before and exc.code == codes.BUDGET_EXHAUSTED:
+                return result
+            raise
+        if result.status == "verdict" or family == families[-1]:
+            return result
+        tell(result)
+        before = family
+
+
+def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_wrapper, follows=None):
+    """Ask one advisor and put the answer on record. `run` starts the wrapper, as `_run_wrapper` does.
+    `follows` names the advisor that gave no verdict just before, in the same attempt."""
     raw_depth = env.get("ADVISOR_DEPTH", "0") or "0"
     # Anything but plain digits is treated as nested: an unreadable depth is not depth zero.
     depth = int(raw_depth) if raw_depth.isascii() and raw_depth.isdigit() else 1
@@ -204,9 +240,9 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_
     if len(window(state, cfg)) >= budget["per_window"]:
         raise ConsultError(f"consult budget exhausted: the window cap of {budget['per_window']} consults is "
                            f"used up; the approver can reset the budget.{rolls(cfg)}", codes.BUDGET_EXHAUSTED)
-    attempts = sum(1 for r in since_reset(state) if r.get("decision") == decision)
-    if attempts >= budget["per_decision"]:
-        raise ConsultError(f"consult budget exhausted: decision {decision!r} already had {attempts} attempts "
+    made = len(attempts(state, decision))
+    if not follows and made >= budget["per_decision"]:
+        raise ConsultError(f"consult budget exhausted: decision {decision!r} already had {made} attempts "
                            f"(per-decision cap {budget['per_decision']}); the approver must reset the budget",
                            codes.BUDGET_EXHAUSTED)
 
@@ -253,8 +289,11 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_
     else:
         status = "verdict"
 
-    state.append("consults", {"decision": decision, "seat": seat, "builder": builder, "advisor": advisor,
-                              "model": model, "status": status, "exit": exit_code})
+    record = {"decision": decision, "seat": seat, "builder": builder, "advisor": advisor,
+              "model": model, "status": status, "exit": exit_code}
+    if follows:
+        record["follows"] = follows
+    state.append("consults", record)
     if status == "verdict":
         receipt = {"decision": decision, "seat": seat, "builder": builder, "advisor": advisor, "model": model,
                    "verdict": verdict, "output_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest()}
