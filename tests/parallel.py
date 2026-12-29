@@ -21,6 +21,7 @@ import unittest
 from multiprocessing import connection
 
 LIMIT = 300  # seconds for one test; the slowest take well under one minute
+MOST = 60  # workers; Windows can wait for no more than some sixty things at once
 SIGNED_OFF = "signed off"
 
 
@@ -126,7 +127,7 @@ def run(names, start, top, jobs, limit, say=print):
             worker = idle.pop() if idle else Worker(context, start, top, names)
             worker.give(*waiting.popleft(), limit)
             busy.append(worker)
-        connection.wait([end for worker in busy for end in (worker.pipe, worker.process.sentinel)], timeout=1)
+        connection.wait([worker.pipe for worker in busy], timeout=1)  # one that dies closes its pipe
         for worker in list(busy):
             report = worker.report()
             if report is None:
@@ -170,7 +171,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m tests.parallel", description=__doc__.split("\n")[0])
     parser.add_argument("-s", "--start", default="tests", help="the folder with the tests")
     parser.add_argument("-t", "--top", default=".", help="the folder that the names of the tests start from")
-    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help="how many at once")
+    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1, help=f"how many at once, up to {MOST}")
     parser.add_argument("--limit", type=float, default=LIMIT, help="seconds that one test may take")
     chosen = parser.parse_args(argv)
     if chosen.jobs < 1:
@@ -181,7 +182,8 @@ def main(argv=None):
         print("\n".join(errors))
         print("FAILED: some tests could not be loaded")
         return 1
-    return 0 if run([test.id() for test in tests], chosen.start, chosen.top, chosen.jobs, chosen.limit) else 1
+    return 0 if run([test.id() for test in tests], chosen.start, chosen.top, min(chosen.jobs, MOST),
+                    chosen.limit) else 1
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """The parallel runner fails whenever a test did not run, or was not heard of again."""
 
+import multiprocessing.connection
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,17 @@ class ParallelRunnerTest(unittest.TestCase):
         self.assertIn("skipped 1: not today", output)
         self.assertIn("Discovered 4 tests, ran 4 ", output)
         self.assertTrue(output.rstrip().endswith("OK"), output)
+
+    def test_more_workers_than_one_wait_can_hold(self):
+        code, output = self.suite("class T(unittest.TestCase):\n    def test_a(self): pass", "-j", "1000")
+        self.assertEqual(code, 0, output)
+        self.assertIn(" on 60 workers", output)
+        ends = [multiprocessing.Pipe() for _ in range(60)]
+        ends[-1][1].send("here")
+        self.assertEqual(multiprocessing.connection.wait([ours for ours, _ in ends], timeout=30), [ends[-1][0]])
+        for pair in ends:
+            for end in pair:
+                end.close()
 
     def test_every_way_to_fail_is_a_failure(self):
         self.assert_fails("""
