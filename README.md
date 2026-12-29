@@ -942,7 +942,7 @@ Read this before you rely on it.
 python -m unittest discover -s tests -t .
 ```
 
-To run the same tests several at once, by default two more than there are processors:
+To run the same tests several at once, by default one per processor:
 
 ```sh
 python -m tests.parallel

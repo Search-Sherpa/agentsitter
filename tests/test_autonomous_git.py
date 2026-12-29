@@ -184,14 +184,15 @@ class ScannerTest(unittest.TestCase):
 
     def test_pathological_input_is_scanned_in_linear_time(self):
         # One default-limit blob of each of these took 10 to 18 seconds before the patterns
-        # were made linear; now about one second. The bound leaves room for a slow machine.
+        # were made linear; now about one second. The bound leaves room for a slow machine. It is
+        # on processor time, because other tests can run at the same time.
         for label, data in (("underscores", b"_" * 5242880), ("dots", b"." * 5242880),
                             ("words", b"a_" * 2621440), ("key prefixes", b"sk-" * 1700000),
                             ("headers", b"-----BEGIN " * 400000), ("names", b"token" * 1000000)):
             with self.subTest(shape=label):
-                started = time.monotonic()
+                started = time.process_time()
                 gitscan.content_findings(data)
-                self.assertLess(time.monotonic() - started, 6.0)
+                self.assertLess(time.process_time() - started, 6.0)
 
 
 class FakeGit:
