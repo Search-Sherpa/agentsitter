@@ -18,8 +18,10 @@ from pathlib import Path
 
 from . import codes, consult, gate, gitallow, gitpolicy, gitscan, hooks, lanes, prmerge
 
-# Every way gh has to merge a pull request: the command, the REST path and the GraphQL calls.
-PR_MERGE = re.compile(r"\bpr\b.*\bmerge\b|/merge\b|PullRequestAutoMerge|mergePullRequest|enqueuePullRequest", re.I | re.S)
+# Every way gh has to merge: the command, the REST paths, the GraphQL calls by name, and a GraphQL
+# call whose text is in a file or on stdin, where nobody can see here what it does.
+PR_MERGE = re.compile(r"\bpr\b.*\bmerge\b|/merges?\b|PullRequestAutoMerge|mergePullRequest|mergeBranch"
+                      r"|enqueuePullRequest|\bgraphql\b.*(?:--input\b|=[\x22']?@)|(?:--input\b|=[\x22']?@).*\bgraphql\b", re.I | re.S)
 RUN_PREFIX = re.compile(
     # agent-babysitter and babysitter are the pre-0.2.0 names.
     r"""^\s*(?:(?:agentsitter|(?:agent-)?babysitter)(?:\.exe)?|(?:"[^"]*python[^"]*"|'[^']*python[^']*'|\S*python\S*)\s+-m\s+(?:agentsitter|agent_babysitter))\s+run\s+--(?:\s+|$)""",
@@ -325,7 +327,8 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
             outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "pr-merge-form",
                               f"{shown} is refused. With the pull request's head commit checked out and pushed, run "
                               "`agentsitter consult --decision pr-merge:<sha> --seat code --brief-file <file>`, then "
-                              "`gh pr merge <number> --merge --match-head-commit <sha>` alone on its line.")
+                              "`gh pr merge <number> --merge --match-head-commit <sha>` alone on its line. If this is a "
+                              "GraphQL query and no merge, put its text on the command line instead of in a file.")
         else:
             seat = result.seat if any(m.lane == 2 for m in live) else ""
             outcome = Outcome(codes.OK, result.lane, "advisor-only",

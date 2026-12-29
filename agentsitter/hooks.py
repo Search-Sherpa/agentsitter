@@ -234,14 +234,13 @@ def _advise(name, argv, stdin_text, cfg, env):
                                 " Take it out of the branch history (a later commit that deletes it is not enough), "
                                 "then push again. If it is a made-up value, build it from parts or give it a name "
                                 "that does not call it a secret.")
-    reason = "no branch check configured"
-    if name in AUTONOMOUS_HOOKS and cfg["git"]["autonomous_feature_branch"]:
-        allowed, reason = gitpolicy.decide(name, argv, stdin_text, cfg, findings)
+    reason = "no branch check for this hook"
+    if name in AUTONOMOUS_HOOKS:
+        # The warnings do not depend on the setting that waives signatures in governed mode.
+        checking = {**cfg, "git": {**cfg["git"], "autonomous_feature_branch": True}}
+        allowed, reason = gitpolicy.decide(name, argv, stdin_text, checking, findings)
         if not allowed:
             print(f"agentsitter: advisor-only warning: {reason}", file=sys.stderr)
-    elif findings:
-        reason = gitpolicy.shown(findings)
-        print(f"agentsitter: advisor-only warning: {reason}", file=sys.stderr)
     st.append("audit", {"git_hook": name, "lane": 3, "status": "advisor-only", "code": codes.OK, "reason": reason[:500]})
     return codes.OK
 

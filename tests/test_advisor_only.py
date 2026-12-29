@@ -116,6 +116,24 @@ class AdvisorOnlyTest(unittest.TestCase):
         self.commit("a", "password: " + "AbCdEfGhIj1" + "234567890xyz")
         self.assertIn("may hold a secret", self.push().stderr)
 
+    def test_a_secret_in_a_file_that_is_too_large_is_refused(self):
+        settings = json.loads(self.path.read_text(encoding="utf-8"))
+        settings["git"]["max_file_bytes"] = 100
+        self.path.write_text(json.dumps(settings), encoding="utf-8")
+        self.pushing()
+        self.commit("big", "x" * 200 + "\ns=" + "AKIA" + "ABCDEFGHIJKLMNOP")
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AWS access key id: big", result.stderr)
+
+    def test_branch_warnings_do_not_need_the_governed_setting(self):
+        self.path.write_text(json.dumps({"mode": "advisor-only"}), encoding="utf-8")
+        self.pushing()
+        self.commit("a", "text")
+        result = self.push("origin", "topic:main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("main is a protected branch", result.stderr)
+
     def test_a_push_that_cannot_be_scanned_is_refused(self):
         self.pushing()
         cfg = config.load(self.env)
@@ -145,9 +163,15 @@ class AdvisorOnlyTest(unittest.TestCase):
         merge = f"gh pr merge 1 --merge --match-head-commit {sha}"
         self.cli("check", "--", merge, code=codes.CONSULT_REQUIRED)
         for other in ("gh pr merge 1 --merge", f"{merge} --admin", "gh pr merge 1 --auto",
-                      "gh api -X PUT repos/o/r/pulls/1/merge", f"cd . && {merge}"):
+                      "gh api -X PUT repos/o/r/pulls/1/merge", f"cd . && {merge}",
+                      "gh api -X POST repos/o/r/merges -f base=main -f head=x",
+                      "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
+                      "gh api graphql --input body.json", "gh api graphql -F query=@merge.graphql",
+                      "gh api --input - graphql"):
             with self.subTest(command=other):
                 self.cli("check", "--", other, code=codes.APPROVE_REFUSED)
+        for reading in ("gh pr view 1", "gh api graphql -f query='query { viewer { login } }'", "gh api repos/o/r/pulls/1"):
+            self.cli("check", "--", reading)
         decision = "pr-merge:" + sha
         for verdict, code in (("VERDICT: CHANGES_REQUESTED", codes.CONSULT_REQUIRED), ("VERDICT: APPROVE", codes.OK)):
             consult._write_receipt(consult._receipt_path(self.st, decision), {

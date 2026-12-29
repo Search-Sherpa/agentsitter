@@ -313,7 +313,7 @@ def read_blobs(git, blobs, sizes):
         batch, total = [], 0
 
 
-def _inherited_assignments(git, data, previous, limit):
+def _inherited_assignments(git, data, previous):
     """Only discount unchanged, single-line heuristic matches in the same file.
 
     A parent is either already held by the destination or scanned in this push.
@@ -322,8 +322,6 @@ def _inherited_assignments(git, data, previous, limit):
     if not previous or b"\0" in data:
         return False
     sizes = blob_sizes(git, [previous])
-    if sizes[previous] > limit:
-        return False
     [(_, old)] = read_blobs(git, [previous], sizes)
     if b"\0" in old:
         return False
@@ -373,20 +371,21 @@ def _scan_commits(git, commits, max_file_bytes, *, push=False):
                 findings.append(f"{label}: {path} (commit {commit[:12]})")
     blobs = sorted(origins)
     sizes = blob_sizes(git, blobs)
-    small = []
+    read = []
     for blob in blobs:
         path, commit, _ = origins[blob][0]
         if sizes[blob] > max_file_bytes:
             findings.append(f"{SIZE_LABEL}{max_file_bytes} bytes ({sizes[blob]}): {path} (commit {commit[:12]})")
-        else:
-            small.append(blob)
-    for blob, data in read_blobs(git, small, sizes):
+        # A push may go on with a file that is only too large, so its content is checked as well.
+        if push or sizes[blob] <= max_file_bytes:
+            read.append(blob)
+    for blob, data in read_blobs(git, read, sizes):
         git.check_time()  # content scanning is not a git call, so it checks the clock itself
         path, commit, _ = origins[blob][0]
         for label in content_findings(data):
             if push and label == ENTROPY_LABEL:
                 for path, commit, previous in origins[blob]:
-                    if not _inherited_assignments(git, data, previous, max_file_bytes):
+                    if not _inherited_assignments(git, data, previous):
                         break
                 else:
                     continue

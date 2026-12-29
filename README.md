@@ -51,7 +51,7 @@ What is still refused:
 - edits to protected files, actions against agentsitter itself, and the commands that
   belong to a person's own terminal.
 
-What only warns or runs: files over `git.max_file_bytes`, pushes to a protected branch,
+What only warns or runs: files over `git.max_file_bytes` (their content is still scanned), pushes to a protected branch,
 force pushes, rebases, publishing, deploying and deleting. **Agentsitter does not guard
 those in this mode.** Keep branch protection on at the remote, and keep your own rules for
 what an agent may publish. Lanes, checks and checkpoints are advice, and the stop hook lets
