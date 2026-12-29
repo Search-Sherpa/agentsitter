@@ -25,6 +25,10 @@ class PrMergeError(Exception):
     """The pull request cannot be put to a reviewer as it stands."""
 
 
+class BriefTooLong(PrMergeError):
+    """The brief does not fit this advisor's CLI. One without that limit can still be asked."""
+
+
 def pinned_head(segment):
     """The commit that a plain `gh pr merge` names, or None for any other form of it."""
     words = segment.split() if PLAIN.fullmatch(segment) else []
@@ -117,7 +121,7 @@ def review_brief(decision, brief, cwd, cfg, max_bytes=None, env=None):
         if max_bytes is not None:
             limit = min(limit, max_bytes - len(head.encode("utf-8")) - spare)
         if limit <= 0:
-            raise PrMergeError("the brief and the list of changed files leave no room for the diff")
+            raise BriefTooLong("the brief and the list of changed files leave no room for the diff")
         parts, cut = [], []
         for path in paths:
             if limit <= 0:

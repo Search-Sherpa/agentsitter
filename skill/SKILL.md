@@ -6,7 +6,8 @@ description: How to work under agentsitter governance - keep building, consult a
 # Working under agentsitter
 
 Run `agentsitter status` first. It prints the mode and the advisor order for your
-session. That order is the only one: do not pick an advisor by habit or from another file.
+session. Use that order, and do not pick an advisor by habit. Only the owner, the task or
+the project's own rules can name another reviewer for a question.
 
 If the mode is `advisor-only`:
 
@@ -15,10 +16,11 @@ If the mode is `advisor-only`:
   `agentsitter consult --seat <seat> --decision <id> --brief-file <file>`. It asks the
   advisors in order until one gives a verdict. Check the answer against the files, decide,
   log one line and keep going.
-- Add `--advisor <family>` only when a task names that reviewer or a second opinion is needed.
+- Add `--advisor <family>` only when the owner, the task or a project rule names that
+  reviewer. Never add it to get another answer after a verdict.
 - A verdict that rejects is an answer. Fix what it names; do not ask someone else instead.
-- If no advisor answers, continue with local evidence. A merge review is the exception: no
-  approval, no merge.
+- If no advisor answers, continue with local evidence. A review that a rule or the task
+  requires is the exception: it stays open. For a merge that means no approval, no merge.
 - Never ask for a signature: this mode has none. A refused push names what it found. Take it
   out of the branch history, then push again. Never use `--no-verify`.
 - Warnings are not permission. Live sites, spending, messages to people and deletions stay

@@ -245,7 +245,9 @@ def high_entropy_value(raw):
     if IDENTIFIER.match(text):
         return False  # snake_case or kebab-case words, not a generated token
     if VARIABLE_NAME.match(text):
-        return False  # the name of an environment variable that holds the secret, not the secret
+        parts = text.split("_")
+        if 2 * sum(any(c.isdigit() for c in part) for part in parts) < len(parts):
+            return False  # words: the name of an environment variable that holds the secret
     return entropy(text) >= MIN_ENTROPY
 
 

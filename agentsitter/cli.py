@@ -342,7 +342,8 @@ def cmd_status(args):
         else:
             print("WARNING: pushes are NOT scanned for secrets here. Run `agentsitter install-hooks`.")
         if gitpolicy.owner_mode(cfg, os.getcwd(), os.environ):
-            print("Pull request merges here: another model family must approve the exact commit first.")
+            print("owner mode: ON for this repository. Pull request merges: another model family must approve "
+                  "the exact commit first.")
         return codes.OK
     for line in _autonomy_status(cfg, root):
         print(line)

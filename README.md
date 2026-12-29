@@ -29,8 +29,8 @@ agentsitter consult --seat architecture --decision storage --brief-file question
 
 **One order for every agent.** `advisor_order` in the config (default `grok`, `gemini`,
 `claude`, `codex`) says who is asked, whichever agent is asking and whatever the seat.
-The asking agent's own family is skipped. The next advisor is asked only when one fails or
-gives no verdict. A verdict ends the turn, also one that rejects, so nobody can go on
+The asking agent's own family is skipped. The next advisor is asked only when one fails,
+gives no verdict, or has a CLI that cannot take a brief that long. A verdict ends the turn, also one that rejects, so nobody can go on
 asking until someone agrees. `agentsitter status` prints the order for the current
 session. To put a question to one family, name it with `--advisor`.
 

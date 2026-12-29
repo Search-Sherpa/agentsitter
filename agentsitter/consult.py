@@ -36,6 +36,10 @@ class ConsultError(Exception):
         self.code = code
 
 
+class AdvisorCannotTake(ConsultError):
+    """This advisor cannot be given the brief, so it was not asked. Another one may take it."""
+
+
 @dataclass
 class ConsultResult:
     code: int
@@ -193,8 +197,8 @@ def _write_receipt(path, receipt):
 def consult_in_order(state, cfg, env, decision, seat, brief, cwd, tell=lambda result: None, run=_run_wrapper):
     """Ask the advisors in their order until one gives a verdict, whatever that verdict is.
 
-    Only a failed or silent advisor is passed over: a verdict that rejects ends the turn, so
-    nobody can go on asking until someone agrees. A seat with an advisor of its own in the
+    Only an advisor that fails, stays silent or cannot be given the brief is passed over: a
+    verdict that rejects ends the turn, so nobody can go on asking until someone agrees. A seat with an advisor of its own in the
     config has just that one. `tell` gets each result that was passed over.
     """
     builder = host_family(cfg, env)
@@ -204,6 +208,12 @@ def consult_in_order(state, cfg, env, decision, seat, brief, cwd, tell=lambda re
     for family in families:
         try:
             result = consult(state, cfg, env, decision, seat, brief, cwd, advisor=family, run=run, follows=before)
+        except AdvisorCannotTake as exc:
+            if family == families[-1]:
+                raise
+            # Not asked, so nothing is on record and the next one is not a follow-up of it.
+            tell(ConsultResult(codes.CONSULT_FAILED, "failed", family, "", "", str(exc)))
+            continue
         except ConsultError as exc:
             # The window filled up on the way down: what was asked is on record, so say how it ended.
             if before and exc.code == codes.BUDGET_EXHAUSTED:
@@ -254,6 +264,8 @@ def consult(state, cfg, env, decision, seat, brief, cwd, advisor=None, run=_run_
         try:
             brief = prmerge.review_brief(decision, brief, cwd, cfg, limit, env)
             cwd = prmerge.top_level(cwd, env)  # the brief names files from there
+        except prmerge.BriefTooLong as exc:
+            raise AdvisorCannotTake(str(exc), codes.USAGE) from None
         except prmerge.PrMergeError as exc:
             raise ConsultError(str(exc), codes.USAGE) from None
 

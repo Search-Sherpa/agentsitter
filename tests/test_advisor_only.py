@@ -174,6 +174,7 @@ class AdvisorOnlyTest(unittest.TestCase):
         self.path.write_text(json.dumps(settings), encoding="utf-8")
         sha = helpers.git(self.repo, "rev-parse", "HEAD").stdout.strip()
         merge = f"gh pr merge 1 --merge --match-head-commit {sha}"
+        self.assertIn("owner mode: ON for this repository", self.cli("status"))
         self.cli("check", "--", merge, code=codes.CONSULT_REQUIRED)
         for other in ("gh pr merge 1 --merge", f"{merge} --admin", "gh pr merge 1 --auto",
                       "gh api -X PUT repos/o/r/pulls/1/merge", f"cd . && {merge}",

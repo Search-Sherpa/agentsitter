@@ -1044,6 +1044,8 @@ class FailClosedTest(Fixture):
     def test_the_name_of_a_variable_is_not_the_secret_it_holds(self):
         self.assertEqual(gitscan.content_findings(b'"app_password": "MYSHOP4U_WP_APP_PASS"'), [])
         self.assertTrue(gitscan.content_findings(b'"app_password": "' + b"Q7ZK2M_9XWPLT4" + b'VBNRC8HD"'))
+        # Many short groups with digits in them are a generated key, not words.
+        self.assertTrue(gitscan.content_findings(b'"license_secret": "' + b"X7K9_Q2M4_R8T1" + b'_W5Z3_P6N0_B4V7"'))
 
     def test_unchanged_heuristic_line_is_discounted_only_for_a_push(self):
         line = ASSIGNMENT + "\n"
