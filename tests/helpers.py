@@ -59,6 +59,11 @@ def copy_of(build, directory):
     shutil.copytree(_made[build].name, directory, dirs_exist_ok=True)
 
 
+def still(repo):
+    """Nothing in the background after a commit or a push: its lock file would come and go in a copy."""
+    git(repo, "config", "maintenance.auto", "false")
+
+
 def make_repo(directory):
     """An initialised repo with one commit and a local identity."""
     copy_of(_new_repo, directory)
@@ -67,6 +72,7 @@ def make_repo(directory):
 
 def _new_repo(repo):
     git(repo, "init", "-q")
+    still(repo)
     git(repo, "config", "user.name", "Test Builder")
     git(repo, "config", "user.email", "builder@example.invalid")
     git(repo, "config", "commit.gpgsign", "false")
