@@ -949,9 +949,9 @@ python -m tests.parallel
 ```
 
 It fails if a test that was discovered did not run, or if a worker process dies or
-says nothing. The macOS and Windows jobs in CI use it. The Linux jobs run the plain
-command. With `CI` set, both leave out some slow supervised-run tests on Windows and
-count them as skipped.
+says nothing. It refuses a test module with a `load_tests` hook. The macOS and
+Windows jobs in CI use it. The Linux jobs run the plain command. With `CI` set, both
+leave out some slow supervised-run tests on Windows and count them as skipped.
 
 The suite needs git, bash and `ssh-keygen`. It uses stub advisor CLIs from
 `tests/stubs/`, throwaway keys and temporary repositories, and never calls a

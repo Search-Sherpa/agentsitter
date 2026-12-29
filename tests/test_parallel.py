@@ -105,41 +105,48 @@ class ParallelRunnerTest(unittest.TestCase):
                 def test_b(self): time.sleep(3)
             """, "a worker ended with exit code 0 after its last test", "Discovered 2 tests, ran 2 ", "problems 1")
 
-    def test_the_very_test_that_was_discovered_is_run(self):
-        """It has a setting of its own, and one made again from its name would pass."""
-        self.assert_fails("""
-            class T(unittest.TestCase):
-                wrong = False
-                def test_a(self): self.assertFalse(self.wrong, "words of the setting")
-            def load_tests(loader, tests, pattern):
-                test = T("test_a")
-                test.wrong = True
-                return unittest.TestSuite([test])
-            """, "words of the setting", "Discovered 1 tests, ran 1 ", "problems 1")
-
-    def test_two_tests_with_one_name(self):
-        """Each worker has them in another order here, so both run the one that passes."""
+    def test_a_hook_that_builds_tests(self):
+        """It can build tests that differ in more than their name, and differently in each worker."""
         self.assert_fails("""
             import multiprocessing
             class T(unittest.TestCase):
                 wrong = False
                 def test_a(self): self.assertFalse(self.wrong)
+                test_b = test_a
             def load_tests(loader, tests, pattern):
-                pair = [T("test_a"), T("test_a")]
+                pair = [T("test_a"), T("test_b")]
                 pair[multiprocessing.current_process().name.endswith("-1")].wrong = True
                 return unittest.TestSuite(pair)
+            """, "made.test_made has a load_tests hook", "could not be loaded")
+
+    def test_two_tests_with_one_name(self):
+        self.assert_fails("""
+            class T(unittest.TestCase):
+                def test_a(self): pass
+            First = T
+            class T(unittest.TestCase):
+                def test_a(self): pass
             """, "PROBLEM: made.test_made.T.test_a\n2 tests have this name", "Discovered 2 tests, ran 2 ", "problems 1")
 
     def test_a_worker_that_discovers_other_tests(self):
+        """The one that differs comes last, so the tests that a worker is given are all in their place."""
         self.assert_fails("""
             import multiprocessing
             class T(unittest.TestCase):
+                def test_a(self): pass
                 def test_b(self): pass
-                if not multiprocessing.parent_process():
-                    def test_a(self): pass
-                else:
+            if multiprocessing.parent_process():
+                class Z(unittest.TestCase):
                     def test_c(self): pass
-            """, "its worker found made.test_made.T.test_b in its place", "Discovered 2 tests, ran 0 ")
+            """, "its worker did not discover the same tests", "Discovered 2 tests, ran 0 ")
+
+    def test_a_worker_that_cannot_load_a_module(self):
+        self.assert_fails("""
+            import multiprocessing
+            if multiprocessing.parent_process(): import no_such_module_anywhere
+            class T(unittest.TestCase):
+                def test_a(self): pass
+            """, "its worker did not discover the same tests", "No module named 'no_such_module_anywhere'")
 
     def test_a_module_that_cannot_be_loaded(self):
         self.assert_fails("import no_such_module_anywhere", "no_such_module_anywhere", "could not be loaded")

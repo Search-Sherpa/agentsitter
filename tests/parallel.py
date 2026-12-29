@@ -3,9 +3,12 @@
     python -m tests.parallel [--jobs N]
 
 Each worker process discovers the same tests, takes one at a time by its place in that list, and
-reports it before it gets the next one. The run passes only if every test that was discovered is
-reported as run and passed, no two have one name, and every worker signs off and ends in order. So
-a worker that dies, says nothing, finds other tests or runs another number of them fails the run.
+reports it before it gets the next one. The run passes only if every worker discovered the very same
+list, every test on it is reported as run and passed, and every worker signs off and ends in order.
+So a worker that dies, says nothing, finds other tests or runs another number of them fails the run.
+
+A test is told apart by its name. So two tests with one name fail the run, and so does a `load_tests`
+hook, which could build tests that differ in more than that. Use `unittest discover` for those.
 """
 
 import argparse
@@ -21,6 +24,13 @@ LIMIT = 300  # seconds for one test; the slowest take well under one minute
 SIGNED_OFF = "signed off"
 
 
+class Loader(unittest.TestLoader):
+    def loadTestsFromModule(self, module, *args, **options):
+        if hasattr(module, "load_tests"):
+            self.errors.append(f"{module.__name__} has a load_tests hook, which only `unittest discover` can run")
+        return super().loadTestsFromModule(module, *args, **options)
+
+
 def discover(start, top):
     """The tests that `unittest discover` runs, in its order, and what could not be loaded."""
     def tests_in(suite):
@@ -29,23 +39,23 @@ def discover(start, top):
                 yield from tests_in(item)
             else:
                 yield item
-    loader = unittest.TestLoader()
+    loader = Loader()
     return list(tests_in(loader.discover(start, top_level_dir=top))), loader.errors
 
 
-def work(pipe, start, top):
-    """In a worker: run each test whose place and name arrive, until None does, and report each one."""
-    tests, _ = discover(start, top)
+def work(pipe, start, top, names):
+    """In a worker: run each test whose place arrives, until None does, and report each one."""
+    tests, errors = discover(start, top)
+    same = [test.id() for test in tests] == names
     while True:
-        given = pipe.recv()
-        if given is None:
+        place = pipe.recv()
+        if place is None:
             pipe.send(SIGNED_OFF)
             return
-        place, name = given
-        test, tests[place] = tests[place], None  # let go of what a test leaves on itself
-        if test.id() != name:
-            pipe.send((0, [f"its worker found {test.id()} in its place"], [], 0.0))
+        if not same:
+            pipe.send((0, ["\n".join(["its worker did not discover the same tests", *errors])], [], 0.0))
             continue
+        test, tests[place] = tests[place], None  # let go of what a test leaves on itself
         result, began = unittest.TestResult(), time.monotonic()
         unittest.TestSuite([test]).run(result)
         problems = [f"{test}\n{text}" for test, text in result.errors + result.failures]
@@ -54,16 +64,16 @@ def work(pipe, start, top):
 
 
 class Worker:
-    def __init__(self, context, start, top):
+    def __init__(self, context, start, top, names):
         self.pipe, theirs = context.Pipe()
-        self.process = context.Process(target=work, args=(theirs, start, top), daemon=True)
+        self.process = context.Process(target=work, args=(theirs, start, top, names), daemon=True)
         self.process.start()
         theirs.close()
 
     def give(self, place, name, limit):
         self.place, self.name, self.limit, self.deadline = place, name, limit, time.monotonic() + limit
         try:
-            self.pipe.send((place, name))
+            self.pipe.send(place)
         except OSError:
             pass  # it has died; report() says so
 
@@ -113,7 +123,7 @@ def run(names, start, top, jobs, limit, say=print):
 
     while waiting or busy:
         while waiting and len(busy) < jobs:
-            worker = idle.pop() if idle else Worker(context, start, top)
+            worker = idle.pop() if idle else Worker(context, start, top, names)
             worker.give(*waiting.popleft(), limit)
             busy.append(worker)
         connection.wait([end for worker in busy for end in (worker.pipe, worker.process.sentinel)], timeout=1)
@@ -140,7 +150,7 @@ def run(names, start, top, jobs, limit, say=print):
         if ran[place] != 1:
             problem(name, f"was discovered, and ran {ran[place]} times")
     for name, count in collections.Counter(names).items():
-        if count > 1:  # the workers could each discover them in another order, and miss one
+        if count > 1:
             problem(name, f"{count} tests have this name, and only a name of its own tells a test apart")
     if not names:
         problem("the suite", "no test was discovered")
