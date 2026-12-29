@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   measure:
-    name: all tests, other disk, 6 workers, ${{ matrix.python }} no. ${{ matrix.number }}
+    name: all tests, bash, ${{ matrix.python }} no. ${{ matrix.number }}
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
@@ -17,6 +17,9 @@ jobs:
       matrix:
         python: ["3.9", "3.14"]
         number: [1, 2, 3, 4, 5]
+    env:
+      TEMP: D:\a\_temp
+      TMP: D:\a\_temp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -25,9 +28,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Run the tests, several at once
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
+        shell: bash
         run: python -m tests.parallel -j 6
-      - name: Install the package
-        run: python -m pip install --no-deps .
+      - run: python -m tests.which pwsh
+      - run: python -m tests.which bash
+        shell: bash
