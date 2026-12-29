@@ -6,9 +6,13 @@ Anything else is still lane 3. The rule is fail-closed: every check that cannot
 be settled, and every git command that errors, counts as "not allowed", and the
 caller then falls through to the ordinary signed-approval block.
 
-Only `pre-commit` and `pre-push` are ever waived. The shell rules in `lanes.py`
+Only `pre-commit` and `pre-push` are waived. The shell rules in `lanes.py`
 are not touched: an amend, `--no-verify`, `git -C ...`, a changed directory or an
 environment assignment still makes the command itself lane 3.
+
+In a repository named in `git.autonomous_repositories` (owner mode) a merge of an
+allowed remote's default branch into a feature branch is waived as well, and a push
+that fails the scan is refused without the way out of a signed approval.
 """
 
 import fnmatch
@@ -35,6 +39,7 @@ class Branches:
         self.patterns = [(name if name.casefold().startswith("refs/") else HEADS + name).casefold()
                          for name in settings["protected_branches"]]
         self.defaults = set()
+        self.tracking = []  # the same default branches as this repository last fetched them
         for remote in settings["allowed_remotes"]:
             head = text(git.run(["symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD"], ok=(0, 1)).stdout)
             if not head:
@@ -43,11 +48,55 @@ class Branches:
             if not head.startswith(prefix) or head == prefix:
                 raise gitscan.ScanError(f"{prefix}HEAD points at {head}, which is not a branch of that remote")
             self.defaults.add((HEADS + head[len(prefix):]).casefold())
+            self.tracking.append(head)
 
     def protects(self, ref):
         """True when the full ref is protected. Case is ignored, so `Main` is `main`."""
         folded = ref.casefold()
         return folded in self.defaults or any(fnmatch.fnmatchcase(folded, p) for p in self.patterns)
+
+
+# Set in the environment, these make git act on another repository than the one it is run in, read
+# its objects or its index from another place, or follow settings that no config file holds.
+REDIRECTS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+
+
+def redirected(env=None):
+    """True when the environment of a command points git somewhere of its own choice."""
+    return any(name in (os.environ if env is None else env) for name in REDIRECTS)
+
+
+def owner_mode(cfg, cwd=None, env=None):
+    """True when the repository at `cwd` is one the owner listed. Every doubt is False.
+
+    A linked worktree counts as its main checkout, which git's common directory names. The
+    worktree's own path proves nothing, and neither does a git directory that only claims
+    that common directory: it must be the common directory or lie in its `worktrees`.
+
+    With `cwd` a command that is still to run is judged, in the environment `env`. Without
+    it one of our git hooks asks. There git itself has set GIT_DIR and others, but never GIT_COMMON_DIR.
+    """
+    settings = cfg.get("git", {})
+    if not settings.get("autonomous_feature_branch") or not settings.get("autonomous_repositories"):
+        return False
+    if redirected(env) if cwd is not None else "GIT_COMMON_DIR" in os.environ:
+        return False
+    try:
+        common, own = text(gitscan.Git(cwd=cwd, env=env).run(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir"]).stdout).splitlines()
+        if _real(own) != _real(common) and os.path.split(os.path.dirname(_real(own))) != (_real(common), "worktrees"):
+            return False
+        folder, name = os.path.split(os.path.normpath(common))
+        if name.casefold() != ".git" or not os.path.isabs(common) or not os.path.isdir(common):
+            return False  # a bare repository, a submodule, or a git directory kept elsewhere
+        return _real(folder) in {_real(entry) for entry in settings["autonomous_repositories"]}
+    except (gitscan.ScanError, OSError, ValueError):
+        return False
+
+
+def _real(path):
+    return os.path.normcase(os.path.realpath(path))
 
 
 def _config_value(git, key, boolean=False):
@@ -72,6 +121,48 @@ def _merge_in_progress(git):
     except OSError as exc:
         raise gitscan.ScanError(f"cannot tell whether a merge is in progress ({exc.__class__.__name__})") from None
     return True
+
+
+def _merge_heads(git, name):
+    """The commits a merge brings in, or [] when a plain commit is being made."""
+    heads = set()
+    if _merge_in_progress(git):
+        with open(text(git.run(["rev-parse", "--git-path", "MERGE_HEAD"]).stdout), encoding="ascii") as handle:
+            heads.update(handle.read().split())
+        if not heads:
+            raise gitscan.ScanError("MERGE_HEAD is empty")
+    if name == "pre-merge-commit":
+        # git writes MERGE_HEAD only after this hook, but `git merge` itself exports one
+        # GITHEAD_<commit> for every commit it merges. A stray one can only cause a refusal.
+        named = {key[len("GITHEAD_"):] for key in os.environ if key.startswith("GITHEAD_")}
+        if not named:
+            raise gitscan.ScanError("git did not name the commits being merged")
+        heads |= {sha.lower() for sha in named}  # Windows gives variable names in upper case
+    if not all(gitscan.HEX_ID.match(sha) for sha in heads):
+        raise gitscan.ScanError("a merged commit is named in a form that cannot be read")
+    return sorted(heads)
+
+
+def current_branch_problem(git, settings):
+    """Why HEAD is not on a branch an agent may work on, or None."""
+    head = text(git.run(["symbolic-ref", "-q", "HEAD"], ok=(0, 1)).stdout)
+    if not head.startswith(HEADS) or head == HEADS:
+        return "HEAD is not on a branch"
+    return f"{head} is a protected branch" if Branches(git, settings).protects(head) else None
+
+
+def _merge(git, name, settings):
+    """A merge commit in owner mode: only an allowed remote's default branch, only into a feature branch."""
+    problem = current_branch_problem(git, settings)
+    if problem:
+        return False, problem
+    tracking = Branches(git, settings).tracking
+    if not tracking:
+        return False, "no allowed remote has its default branch recorded here (git remote set-head <remote> -a)"
+    for sha in _merge_heads(git, name):
+        if not any(git.run(["merge-base", "--is-ancestor", sha, ref], ok=(0, 1)).returncode == 0 for ref in tracking):
+            return False, f"the merged commit {sha[:12]} is not on {' or '.join(tracking)}"
+    return True, f"merge of {' or '.join(tracking)} into a feature branch"
 
 
 def _commit(git, settings):
@@ -104,9 +195,32 @@ def _updates(stdin_text):
     return updates
 
 
-def _push(git, argv, stdin_text, settings):
+def scan(argv, stdin_text, cfg):
+    """What the secret and size scan finds in the commits a push would publish, over all its updates.
+
+    Raises ScanError when that cannot be settled, whatever the cause.
+    """
+    git, url, found = gitscan.Git(), argv[1] if len(argv) > 1 else "", []
+    try:
+        for local_ref, local_sha, remote_ref, remote_sha in _updates(stdin_text):
+            if not gitscan.is_zero(local_sha):  # a deletion publishes nothing
+                found += [f"{local_ref} -> {remote_ref}: {finding}" for finding in
+                          gitscan.scan_push(git, local_sha, remote_sha, cfg["git"]["max_file_bytes"], url)]
+    except gitscan.ScanError:
+        raise
+    except Exception as exc:  # a bug in a check must never read as a clean scan
+        raise gitscan.ScanError(exc.__class__.__name__) from None
+    return found
+
+
+def shown(findings):
+    more = f" (and {len(findings) - 3} more)" if len(findings) > 3 else ""
+    return "; ".join(findings[:3]) + more
+
+
+def _push(git, argv, stdin_text, cfg, findings):
+    settings = cfg["git"]
     remote = argv[0] if argv else ""
-    url = argv[1] if len(argv) > 1 else ""
     # Never repeat an unlisted target: it may be a URL that carries a credential.
     if remote not in settings["allowed_remotes"]:
         return False, "the push target is not a remote named in git.allowed_remotes (a URL never is)"
@@ -138,28 +252,29 @@ def _push(git, argv, stdin_text, settings):
             # 0: the remote's commit is an ancestor, so this only adds commits. 1: it is not.
             if git.run(["merge-base", "--is-ancestor", remote_sha, local_sha], ok=(0, 1)).returncode != 0:
                 return False, f"{where}: not a fast-forward (a force push rewrites history)"
-    limit = settings["max_file_bytes"]
-    for local_ref, local_sha, remote_ref, remote_sha in updates:
-        findings = gitscan.scan_push(git, local_sha, remote_sha, limit, url)
-        if findings:
-            more = f" (and {len(findings) - 3} more)" if len(findings) > 3 else ""
-            return False, (f"{local_ref} -> {remote_ref}: the pushed commits fail the secret and size scan: "
-                           + "; ".join(findings[:3]) + more)
+    findings = scan(argv, stdin_text, cfg) if findings is None else findings
+    if findings:
+        return False, "the pushed commits fail the secret and size scan: " + shown(findings)
     return True, f"{len(updates)} branch update(s) to {remote}, fast-forward, scan clean"
 
 
-def decide(name, argv, stdin_text, cfg):
-    """(allowed, reason) for one git hook run. Every doubt is a refusal."""
+def decide(name, argv, stdin_text, cfg, findings=None):
+    """(allowed, reason) for one git hook run. Every doubt is a refusal.
+
+    `findings` is what `scan` returned for this push, when the caller has it already.
+    """
     settings = cfg["git"]
     if not settings["autonomous_feature_branch"]:
         return False, "git.autonomous_feature_branch is off"
-    if name not in ("pre-commit", "pre-push"):
+    if name not in ("pre-commit", "pre-push") and not (name == "pre-merge-commit" and owner_mode(cfg)):
         return False, f"{name} is never waived"
     git = gitscan.Git()
     try:
+        if name == "pre-merge-commit" or (name == "pre-commit" and _merge_in_progress(git) and owner_mode(cfg)):
+            return _merge(git, name, settings)
         if name == "pre-commit":
             return _commit(git, settings)
-        return _push(git, list(argv), stdin_text, settings)
+        return _push(git, list(argv), stdin_text, cfg, findings)
     except gitscan.ScanError as exc:
         return False, f"could not be checked: {exc}"
     except Exception as exc:  # a bug in a check must never read as permission

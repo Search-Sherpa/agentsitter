@@ -1,10 +1,12 @@
 """Shared test fixtures: throwaway signing keys, git repos, stub advisor CLIs, CLI runs."""
 
+import atexit
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -44,18 +46,39 @@ def git(repo, *args, env=None, check=True):
                           env=env, check=check)
 
 
+_made = {}
+
+
+def copy_of(build, directory):
+    """Copy into the directory what build(folder) makes. It is made once: git is slow to start on some systems."""
+    if build not in _made:
+        folder = tempfile.TemporaryDirectory()
+        atexit.register(folder.cleanup)
+        build(Path(folder.name))
+        _made[build] = folder
+    shutil.copytree(_made[build].name, directory, dirs_exist_ok=True)
+
+
+def still(repo):
+    """Nothing in the background after a commit or a push: its lock file would come and go in a copy."""
+    git(repo, "config", "maintenance.auto", "false")
+
+
 def make_repo(directory):
     """An initialised repo with one commit and a local identity."""
-    repo = Path(directory)
-    repo.mkdir(parents=True, exist_ok=True)
+    copy_of(_new_repo, directory)
+    return Path(directory)
+
+
+def _new_repo(repo):
     git(repo, "init", "-q")
+    still(repo)
     git(repo, "config", "user.name", "Test Builder")
     git(repo, "config", "user.email", "builder@example.invalid")
     git(repo, "config", "commit.gpgsign", "false")
     (repo / "README.md").write_text("seed\n", encoding="utf-8")
     git(repo, "add", "README.md")
     git(repo, "commit", "-q", "-m", "seed")
-    return repo
 
 
 def base_env(tmp, config=None, family="claude", stub_mode="verdict"):

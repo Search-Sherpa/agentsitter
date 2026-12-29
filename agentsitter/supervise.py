@@ -20,26 +20,42 @@ from .display import clean_text, describe_error
 from .runs import RunError
 
 STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP")
+MADE_BRANCH = "agentsitter: made for supervised run "
 
 
 def _change_worktrees(root, run_dir, env, lock_fd, *args):
-    """`git worktree add` or `remove`, which may take minutes in a big repository.
+    """`git worktree add` or `remove`, which may take minutes in a big repository."""
+    _change(root, run_dir, env, lock_fd, "worktree", *args)
+
+
+def _change(root, run_dir, env, lock_fd, *args):
+    """A git command that changes the repository before the engine has a worktree to work in.
 
     It holds the run's lock like every other child, so that no resume meets it at work."""
     options = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+    what = " ".join(args[:2]) if args[0] == "worktree" else args[0]
     fd, log = tempfile.mkstemp(dir=str(run_dir), prefix=".worktree-", suffix=".log")
     os.close(fd)
     try:
-        done = procs.run(["git", "-C", str(root), *options, "worktree", *args], root, env, log, engine.GIT_SECONDS,
+        done = procs.run(["git", "-C", str(root), *options, *args], root, env, log, engine.GIT_SECONDS,
                          lock_fd=lock_fd)
         said = Path(log).read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
-        raise RunError(f"git worktree {args[0]} could not run ({type(exc).__name__})") from None
+        raise RunError(f"git {what} could not run ({type(exc).__name__})") from None
     finally:
         Path(log).unlink(missing_ok=True)
     if not done.ok:
-        raise RunError(f"git worktree {args[0]} " + ("ran out of time" if done.timed_out
-                                                     else f"failed: {clean_text(said, 300)}"))
+        raise RunError(f"git {what} " + ("ran out of time" if done.timed_out else f"failed: {clean_text(said, 300)}"))
+
+
+def _refuse_a_locked_branch(root, ref):
+    """A lock on the branch that is still to be made is left by a git that was killed, or held by one
+    that is at work. Nothing here can tell which, so a person decides."""
+    shared = Path(os.path.join(str(root), preflight.git_text(root, "rev-parse", "--git-common-dir")[1]))
+    if os.path.lexists(str(shared / (ref + ".lock"))):
+        raise RunError(f"the lock file {_plain(ref + '.lock')} is in the repository's git folder. A git that was "
+                       "stopped left it, or one that is running holds it. When no git is running, delete that "
+                       "file and resume")
 
 
 def _registered(root):
@@ -53,14 +69,26 @@ def _create_worktree(root, run, run_dir, env, lock_fd, again=False):
     """Make the run's branch and worktree. `again`: finish what a stop left undone; no task has begun.
     Returns False when the worktree was there already.
 
-    A branch that is there already is someone else's, unless its name holds this run's id."""
-    branch, path = run["run_branch"], run["worktree"]
+    A branch that is there already is someone else's, unless its name holds this run's id or its
+    reflog says, in its one entry, that this run made it. A branch with a name of the user's own
+    is therefore made first and by itself, with that entry."""
+    branch, path, ref = run["run_branch"], run["worktree"], engine.HEADS + run["run_branch"]
     if again and os.path.realpath(path) in _registered(root):
         return False
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    there = again and preflight.git_text(root, "for-each-ref", "--format=%(objectname)", engine.HEADS + branch)[1]
-    if there and (run["run_id"] not in branch or there != run["base_sha"]):
+    made = MADE_BRANCH + run["run_id"]
+    there = again and preflight.git_text(root, "for-each-ref", "--format=%(objectname)", ref)[1]
+    if there and (there != run["base_sha"] or not (
+            run["run_id"] in branch
+            or preflight.git_text(root, "log", "-g", "--format=%gs", ref, "--", ok=(0, 128))[1].splitlines() == [made])):
         raise RunError(f"the branch {_plain(branch)} exists, and the run cannot tell whether it made it. Start a new run")
+    if not there and run["run_id"] not in branch:
+        if again:
+            _refuse_a_locked_branch(root, ref)
+        # It fails when the branch exists by now: the old value it asks for is "no such ref".
+        _change(root, run_dir, env, lock_fd, "update-ref", "--create-reflog", "-m", made, ref, run["base_sha"],
+                "0" * len(run["base_sha"]))
+        there = True
     _change_worktrees(root, run_dir, env, lock_fd, "add", "-q",
                       *([path, branch] if there else ["-b", branch, path, run["base_sha"]]))
     return True

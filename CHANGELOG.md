@@ -8,6 +8,63 @@ any release may change behaviour.
 
 Development version, not a release. It holds what is on `main` since 0.2.1.
 
+Tests on several processors.
+
+- New `python -m tests.parallel` runs the same tests as `python -m unittest discover -s tests -t .`,
+  which still works, several at once. It fails when the tests that ran are not the tests that were
+  discovered, and when a worker process dies or reports nothing. The Windows and macOS jobs in
+  CI use it, because the Windows ones had reached their time limit.
+- The Windows jobs in CI run every test for Windows. They used to leave out 73 slow ones.
+
+Owner mode for repositories you list.
+
+- New `git.autonomous_repositories` (default `[]`): absolute paths of main checkouts.
+  With `git.autonomous_feature_branch` on, a merge of an allowed remote's default branch
+  into a feature branch needs no signature there, nor does a `gh pr merge` pinned with
+  `--match-head-commit` to a commit that another model family approved.
+- `agentsitter consult --decision pr-merge:<sha>` checks that `HEAD` is that commit and
+  adds the real diff to the brief. Only a plain `VERDICT: APPROVE` on the first line
+  counts for it, and failed consults never unlock the merge.
+- Changed for everyone: the secret and size scan runs on every push, before a signed
+  approval is considered. Findings are part of what is signed and are shown to the
+  approver. A scan that cannot run refuses the push. In owner mode a finding does too.
+- Changed for everyone: an option in front of the subcommand no longer hides a `gh`
+  publishing command. `gh pr -R o/r merge 1`, `gh release -R o/r create v1` and
+  `gh workflow -R o/r run ci.yml` were lane 1 and are now lane 3, like the plain forms.
+- Changed for everyone: the same holds for `gh secret` and `gh variable`
+  (`gh secret -R o/r set X`). `gh release new` is a publishing command like
+  `gh release create`. A program with its Windows suffix is recognized behind a wrapper
+  whose option takes a value (`env -u NAME gh.exe pr merge 1`), and `gh.exe` also in a
+  string that a shell runs. All of these were lane 1 and are now lane 3.
+- New `budget.window_seconds` (default `null`, which changes nothing): a consult counts
+  against `budget.per_window` only for that many seconds. The cap for one decision does
+  not roll.
+- Owner mode is off for a command that runs with any variable set that moves git's index,
+  objects, namespace or settings, not only the repository. `agentsitter status` names it.
+- Every advisor starts at the top of the checkout, also when the consult is run from a
+  folder inside it.
+- New exit code 23: a push was refused by the scan.
+- The scan leaves out every commit the destination already holds, also for a branch that
+  was pushed before. Merging the default branch no longer has its commits scanned again.
+- A push of a tag that names a file or a tree is refused, because it cannot be scanned.
+- `agentsitter status` says whether the repository is in owner mode.
+
+Fewer approvals for work that changes nothing.
+
+- A command line on which every command is known to only read is lane 1, whatever
+  words it holds: a search for `npm publish`, a look at the harness settings, a
+  listing of the state folder. The content of the config and state folders, your own
+  rules and protected paths, and git's state files stay gated for reading too.
+- `agentsitter classify -- <command>` and `check -- <command>` no longer count as the
+  command they ask about.
+- With autonomous feature branches on, these are routine: `git --version`,
+  `git config <key>`, `git -C <path>` before a reading command or `fetch`, the same
+  behind `rtk proxy` or `env -u GITHUB_TOKEN -u GH_TOKEN`, and every order of words
+  and full path that names the same new `.worktrees/NAME` checkout.
+- With it on, `git diff --outp=x` and other shortened spellings of the refused options
+  are refused as well, and `git hash-object -w` in any position. `git diff -w` is not.
+- A blocked command says which rules matched.
+
 Supervised runs (`agentsitter supervise`), started by a person only.
 
 - New `agentsitter supervise --manifest|--resume|--cleanup`: a host-side process
@@ -16,6 +73,11 @@ Supervised runs (`agentsitter supervise`), started by a person only.
   another model family. Work that is not accepted is parked, never dropped. The
   command is refused in agent sessions and without a terminal (exit 22), and the
   new rule `governance-supervise` makes it terminal-only in shell commands.
+- A file that a builder staged, or committed itself, and then deleted from the
+  worktree is parked as well when its task is not accepted, also after a crash.
+  A lane 3 block of such a task goes to `needs_review` and not to an approval.
+- A run with a branch name of its own (`--branch`) can be resumed after a crash
+  between making the branch and making the worktree.
 - New `agentsitter report [RUN_ID]`, lane 1, shows the handoff report of a run.
 - `agentsitter approve` and `agentsitter requests` take `--cwd DIR` to act on the
   requests of another worktree. Nothing is searched for.

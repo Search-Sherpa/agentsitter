@@ -7,10 +7,10 @@ procedure: exit codes, consults, approvals and autonomous continuation.
 
 ## Layout
 
-- `agentsitter/`: the package. `lanes.py` classifies commands, `enforce.py`
-  decides, `hooks.py` holds the git and agent-harness hooks, `gate.py` handles
+- `agentsitter/`: the package. `lanes.py` classifies commands, `reading.py` names
+  the lines that can only read, `enforce.py` decides, `hooks.py` holds the git and agent-harness hooks, `gate.py` handles
   signed approvals, `consult.py` runs advisors, `gitallow.py`, `gitpolicy.py` and
-  `gitscan.py` cover feature-branch git, `auto.py` is autonomous continuation,
+  `gitscan.py` cover feature-branch git, `prmerge.py` reviewed pull request merges, `auto.py` is autonomous continuation,
   `manifest.py` validates the task manifest, `report.py` writes the handoff
   report, `display.py` makes untrusted text safe to show, and `config.py` holds
   the defaults. A supervised run is `supervise.py` (start, resume, clean up),
@@ -30,8 +30,8 @@ procedure: exit codes, consults, approvals and autonomous continuation.
   python -m unittest discover -s tests -t .
   ```
 
-  `python tests/run_parallel.py` runs the same tests in several processes, and fails if
-  one of them did not run. CI uses it.
+  `python -m tests.parallel` runs the same tests in several processes, and fails if
+  one of them did not run. The macOS and Windows jobs in CI use it.
 
 - When code and documentation disagree, check the code, then correct the text.
 
@@ -91,7 +91,9 @@ for a commit on a feature branch and for a non-force push of one to an allowed
 remote. The waiver never applies to a commit on a detached `HEAD` or one that
 concludes a merge, to a push from a shallow repository or one that would also push
 submodules, or to a push that is not a scan-clean new branch or fast-forward.
-Check with `agentsitter status`. While it is on, use plain forms:
+Check with `agentsitter status`. If it also says owner mode is on for the repository, a
+merge of the remote default branch into a feature branch and a reviewed `gh pr merge` need
+no approval, in the forms that `skill/SKILL.md` gives. While the setting is on, use plain forms:
 
 - read-only commands such as `git status`, `git diff`, `git log`, `git show`;
 - `git add`, `git fetch`, `git checkout -b <new>`, `git switch -c <new>`;
@@ -105,7 +107,9 @@ git worktree add --no-track -b docs/topic .worktrees/topic origin/main
 ```
 
 The destination is one named directory under `.worktrees/` or
-`.claude/worktrees/`. The `--no-track` flag is optional. Omit the base or
+`.claude/worktrees/`, or its full path in this repository
+with forward slashes, on a line that does not change directory first. The words may come in any
+order. The `--no-track` flag is optional. Omit the base or
 use `HEAD`, `main`, `master`, or main or master on an allowed remote. If
 the installed version is uncertain, use `agentsitter classify` on the exact
 command first. A lane 1 result needs no signature.
@@ -118,13 +122,15 @@ These still need an approval:
 - amend, merge, rebase, `git pull`, force pushes and branch deletion;
 - creating, deleting or pushing a tag (listing tags is fine);
 - other forms of `git worktree add`, plus worktree removal, move, prune and repair;
-- any option before the subcommand, such as `git -C` or `git -c`. Only
+- an option before the subcommand, such as `git -c`. `git -C <path>` is accepted
+  before a command that only reads and before `fetch`. Otherwise only
   `--no-pager`, `-P` and `--no-optional-locks` are accepted, and not on a commit
   or push;
 - `$`, a backtick or another shell rewrite in a git command;
-- git run through another program, such as `bash -c` or `env`. Only the wrappers
+- git run through another program, such as `bash -c` or `env` (except `rtk proxy`
+  and `env -u GITHUB_TOKEN -u GH_TOKEN` before reading or `fetch`). Only the wrappers
   `rtk` and `time` are recognized;
-- a push whose commits fail the secret and file-size scan.
+- a push whose commits fail the secret and file-size scan (in owner mode it is refused).
 
 ## This repository is public
 

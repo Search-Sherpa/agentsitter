@@ -24,11 +24,15 @@ class ResumeCase(Supervised):
         return [self.show(f"{ref}:{name}") for ref in refs]
 
 
+def stages_and_deletes(case, worktree, name="staged.txt"):
+    """What a builder does that leaves work in the index and nowhere else."""
+    write(name, "staged\n")(worktree)
+    case.git("add", name, cwd=worktree)
+    (Path(worktree) / name).unlink()
+
+
 class CrashTest(ResumeCase):
     """The process dies right before each step that changes something, one step at a time."""
-
-    on_windows_ci = {"test_a_crash_on_the_way_to_parking_part_1", "test_a_crash_on_the_way_to_acceptance",
-                     "test_a_crash_while_the_builder_works"}
 
     def crash_at(self, number, review):
         """Launch, and die before the number-th changing step. Returns what that was, or None."""
@@ -235,6 +239,44 @@ class CrashTest(ResumeCase):
             self.resume()
         self.assertEqual((self.git("rev-parse", "mine"), self.prompts), (self.git("rev-parse", "HEAD"), []))
 
+    def test_a_crash_before_the_worktree_of_a_branch_with_a_name_of_its_own_is_made(self):
+        def dies_before(root, *args):
+            raise Crash()
+        with mock.patch.object(supervise, "_change_worktrees", dies_before), self.assertRaises(Crash):
+            self.launch(self.manifest(ONE), branch="mine")
+        self.assertEqual((self.record()["status"], self.git("rev-parse", "mine")),
+                         ("creating", self.git("rev-parse", "HEAD")))
+        self.sessions = [write("a.txt")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual((self.completed(), self.record()["run_branch"]), (["t1"], "mine"))
+
+    def test_a_lock_left_on_the_branch_that_is_still_to_be_made_is_for_a_person_to_remove(self):
+        def dies_with_a_lock(root, *args):
+            self.leave_lock(self.repo / ".git", "refs/heads/mine.lock")
+            raise Crash()
+        with mock.patch.object(supervise, "_change", dies_with_a_lock), self.assertRaises(Crash):
+            self.launch(self.manifest(ONE), branch="mine")
+        self.assertEqual(self.git("for-each-ref", "refs/heads/mine"), "")
+        lock = self.repo / ".git" / "refs" / "heads" / "mine.lock"
+        with self.assertRaisesRegex(runs.RunError, "delete that file and resume"):
+            self.resume()
+        self.assertTrue(lock.exists())  # however old it is: another git may hold it
+        lock.unlink()
+        self.sessions = [write("a.txt")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertEqual((self.completed(), self.record()["run_branch"]), (["t1"], "mine"))
+
+    def test_a_branch_of_the_same_name_that_somebody_made_after_a_crash_is_not_taken_over(self):
+        def dies_before(root, *args):
+            raise Crash()
+        with mock.patch.object(supervise, "_change_worktrees", dies_before), self.assertRaises(Crash):
+            self.launch(self.manifest(ONE), branch="mine")
+        self.git("branch", "-q", "-D", "mine")
+        self.git("branch", "mine")  # at the same commit, so only its history tells them apart
+        with self.assertRaisesRegex(runs.RunError, "cannot tell whether it made it"):
+            self.resume()
+        self.assertEqual(self.prompts, [])
+
     def test_a_crash_while_the_builder_works(self):
         def dies(worktree, **_):
             write("a.txt", "first\n")(worktree)
@@ -246,6 +288,27 @@ class CrashTest(ResumeCase):
         self.sessions = [write("a.txt", "second\n")]
         self.assertEqual(self.resume(), codes.OK, self.printed)
         self.assertEqual((self.parked(), self.completed()), (["first\n"], ["t1"]))
+
+    def test_a_stop_right_after_staged_work_was_noted_does_not_lose_it(self):
+        def session(worktree, **_):
+            stages_and_deletes(self, worktree)
+            return write("a.txt", "first\n")(worktree)
+
+        real = engine.Engine._note_staged
+
+        def dies(running):
+            real(running)
+            if "staged_trees" in running.run:
+                raise Crash()  # before anything else is put on record
+        self.sessions = [session]
+        with mock.patch.object(engine.Engine, "_note_staged", dies), self.assertRaises(Crash):
+            self.launch(self.manifest(ONE))
+        self.assertEqual(len(self.record()["staged_trees"]), 1)
+        self.sessions = [write("a.txt", "second\n")]
+        self.assertEqual(self.resume(), codes.OK, self.printed)
+        self.assertIn("staged\n", self.parked("staged.txt"))
+        self.assertNotIn("staged_trees", self.record())
+        self.assertEqual(self.show(self.head() + ":staged.txt"), "")
 
     def test_work_that_is_only_in_the_commit_or_only_staged_is_kept(self):
         def verify_dies(running, task, commit, before):
@@ -454,9 +517,6 @@ class SignalTest(ResumeCase):
 
 class ApprovalTest(ResumeCase):
     COMMAND = "make release"
-    on_windows_ci = {"test_a_blocked_command_waits_and_other_tasks_go_on",
-                     "test_a_blocked_commit_is_replayed_exactly_and_its_approval_is_used_up",
-                     "test_missing_expired_and_spent_approvals_are_reported_and_nothing_is_built"}
 
     def setUp(self):
         super().setUp()
@@ -555,6 +615,44 @@ class ApprovalTest(ResumeCase):
         self.launch(self.manifest(ONE))
         self.assertEqual(self.statuses(), {"t1": "needs_review"})
         self.assertIn("nested repository", self.task("t1")["reason"])
+
+    def test_a_file_that_was_staged_and_then_deleted_is_kept_when_a_command_or_a_commit_is_blocked(self):
+        for block in (self.asks, self.blocks_a_commit):
+            with self.subTest(block=block.__name__):
+                def session(worktree, **_):
+                    stages_and_deletes(self, worktree)
+                    return block()(worktree)
+                self.sessions = [session]
+                self.launch(self.manifest(ONE))
+                entry = self.task("t1")
+                # Approving would bring back the worktree's files only, so no approval is offered.
+                self.assertEqual((entry["status"], self.completed()), ("needs_review", []), entry)
+                self.assertIn("only bring back a part", entry["reason"])
+                self.assertEqual(sorted(self.parked("staged.txt")), ["", "staged\n"])
+                self.assertEqual(self.show(entry["parked_ref"] + ":staged.txt"), "")  # the record names the worktree's work
+                self.assertNotEqual(self.show(entry["parked_ref"] + ":a.txt"), "")
+                kept = [ref for ref in entry["reason"].split() if "/parked/" in ref]
+                self.assertEqual([self.show(f"{ref}:staged.txt") for ref in kept], ["staged\n"])
+                self.assertNotIn("staged_trees", self.record())
+                self.assert_settled()
+
+    def test_staged_work_that_git_no_longer_has_is_said_and_no_approval_is_asked_for(self):
+        real = engine.Engine._staged_trees
+
+        def pruned(running):
+            running.run["staged_trees"] = ["0" * 39 + "1"]  # as after `git gc --prune=now` by a person
+            return real(running)
+
+        def session(worktree, **_):
+            stages_and_deletes(self, worktree)
+            return self.asks()(worktree)
+        self.sessions = [session]
+        with mock.patch.object(engine.Engine, "_staged_trees", pruned):
+            self.launch(self.manifest(ONE))
+        entry = self.task("t1")
+        self.assertEqual(entry["status"], "needs_review", entry)
+        self.assertIn("1 noted tree(s) of staged files are no longer in the repository", entry["reason"])
+        self.assert_settled()
 
     def test_the_same_command_blocked_again_is_noticed(self):
         self.sessions = [self.asks()]
@@ -792,8 +890,6 @@ class ApprovalTest(ResumeCase):
 
 
 class RetryTest(ResumeCase):
-    on_windows_ci = {"test_attempts_that_were_never_reviewed_are_not_used_up"}
-
     def test_a_retry_starts_after_the_reviewed_attempts_and_keeps_both_works(self):
         self.sessions, self.reviews = [write("a.txt", "first\n"), write("a.txt", "x\n")], [ESCALATE, ESCALATE]
         self.launch(self.manifest(ONE))
@@ -833,8 +929,6 @@ class RetryTest(ResumeCase):
 
 
 class ChangedByAPersonTest(ResumeCase):
-    on_windows_ci = {"test_a_file_a_person_left_is_not_deleted", "test_cleanup_removes_only_the_worktree"}
-
     def setUp(self):
         super().setUp()
         self.sessions = [write("a.txt"), write("b.txt")]
@@ -899,14 +993,6 @@ class ChangedByAPersonTest(ResumeCase):
         with self.assertRaisesRegex(runs.RunError, "nothing was removed"):
             supervise.cleanup(self.repo, self.env, self.run_id(), out=self.printed.append)
         self.assertTrue(self.worktree().exists())
-
-
-class WindowsSampleTest(unittest.TestCase):
-    def test_every_name_in_a_sample_is_a_test(self):
-        from . import test_supervise
-        for case in (CrashTest, ApprovalTest, RetryTest, ChangedByAPersonTest, test_supervise.RefuseTest,
-                     test_supervise.InfrastructureTest):
-            self.assertLessEqual(case.on_windows_ci, set(unittest.TestLoader().getTestCaseNames(case)), case)
 
 
 if __name__ == "__main__":

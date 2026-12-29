@@ -31,7 +31,9 @@ DEFAULTS = {
     "host_family": None,
     # Environment variables that prove which family is running, when present.
     "family_markers": {"CLAUDECODE": "claude", "GEMINI_CLI": "gemini"},
-    "budget": {"per_decision": 2, "per_window": 6},
+    # A consult counts against `per_window` for `window_seconds`, or until the approver resets the
+    # budget when that is null. Attempts at one decision always count until a reset.
+    "budget": {"per_decision": 2, "per_window": 6, "window_seconds": None},
     # `model: null` means "use the CLI's own default model".
     "advisors": {
         "claude": {"model": None, "timeout": 180},
@@ -98,6 +100,10 @@ DEFAULTS = {
         "protected_branches": ["main", "master"],
         "allowed_remotes": ["origin"],
         "max_file_bytes": 5242880,
+        # Main checkouts (absolute paths) in which the owner also waives the signature for
+        # merging the remote default branch into a feature branch and for an independently
+        # approved `gh pr merge`. Acts only while autonomous_feature_branch is on.
+        "autonomous_repositories": [],
     },
     # Opt-in autonomous continuation loop (off until `agentsitter auto on`).
     "auto": {
@@ -218,6 +224,16 @@ def validate_git(section):
     for name in section["protected_branches"]:
         if any(ord(char) < 32 or char in " ~^:\\" for char in name):
             raise ConfigError(f"git.protected_branches entry {name!r} is not a branch name or pattern")
+    folders = section["autonomous_repositories"]
+    if not isinstance(folders, list):
+        raise ConfigError("git.autonomous_repositories must be a list of absolute folder paths")
+    for folder in folders:
+        if not isinstance(folder, str) or not folder.strip() or folder != folder.strip():
+            raise ConfigError(f"git.autonomous_repositories holds an empty or badly spaced entry: {folder!r}")
+        # On Windows a path without a drive depends on the current one, so it is not absolute.
+        if (not os.path.isabs(folder) or (os.name == "nt" and not os.path.splitdrive(folder)[0])
+                or any(ord(char) < 32 or char in "*?" for char in folder)):
+            raise ConfigError(f"git.autonomous_repositories entry {folder!r} is not one absolute folder path")
 
 
 def _check_auto_int(section, key, minimum, maximum):
@@ -266,6 +282,7 @@ SUPERVISE_INTS = {
 }
 MAX_RUN_HOURS = 24
 PROMPT_MODES = ("stdin", "file_arg")
+MAX_WINDOW_SECONDS = 365 * 86400
 
 
 def check_supervise_int(key, value):
@@ -337,6 +354,9 @@ def validate(cfg):
     for key in ("per_decision", "per_window"):
         if not isinstance(cfg["budget"].get(key), int) or cfg["budget"][key] < 1:
             raise ConfigError(f"budget.{key} must be a positive integer")
+    seconds = cfg["budget"].get("window_seconds")
+    if seconds is not None and (type(seconds) is not int or not 1 <= seconds <= MAX_WINDOW_SECONDS):
+        raise ConfigError(f"budget.window_seconds must be null or an integer between 1 and {MAX_WINDOW_SECONDS}")
     if not isinstance(cfg["approval"].get("ttl_seconds"), int) or cfg["approval"]["ttl_seconds"] < 1:
         raise ConfigError("approval.ttl_seconds must be a positive integer")
     for builder, seats in cfg["seats"].items():

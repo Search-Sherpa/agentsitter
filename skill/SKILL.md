@@ -12,7 +12,9 @@ wait for the approver, and even then you finish all the preparation first.
 ## The three lanes
 
 - Lane 1, routine: reversible work such as reading, editing source, running
-  tests, `git status`, deleting scratch output. It runs.
+  tests, `git status`, deleting scratch output. It runs. A line made up only of
+  known reading commands is routine whatever words it holds, so keep reading and
+  changing on separate lines, without `$` or loops.
 - Lane 2, non-trivial: dependency changes, schema migrations you author, a big
   or sensitive change set. It runs once one consult with an advisor from a
   different model family is on record for that exact decision.
@@ -36,7 +38,8 @@ use `agentsitter check -- <command>` or `agentsitter run -- <command>`.
   applies: the command is allowed and you proceed on your own judgment, which
   is logged.
 - 12 (budget exhausted): stop. Report your progress to the approver, who can
-  reset the budget.
+  reset the budget. If the message says that a consult stops counting after some
+  time, the window cap empties by itself; the cap for one decision does not.
 - 13 or 14 (own family, or family unknown): fix the family setting
   (`AGENTSITTER_HOST_FAMILY` must name your own family). Never consult your
   own family, and never pick a family that is not yours to get past this.
@@ -44,6 +47,9 @@ use `agentsitter check -- <command>` or `agentsitter run -- <command>`.
   can, then stop. Present a readiness summary to the approver: what the action
   is, why it is needed, what you checked, and the request id from the message.
   Retry the identical action after the approver signs.
+
+- 23 (push refused): the secret and size scan found something, or could not run. There is
+  nothing to sign. Fix the cause that the message names, then push again.
 
 ## Git on a feature branch
 
@@ -55,18 +61,37 @@ protected branch (`main`, `master` and the remote's default branch).
 - A plain `git push origin <branch>` is allowed only as a fast-forward of a
   branch (never a tag, a deletion, `--mirror` or `--force`), to a listed remote
   and never to a URL.
-- The push is refused, and a signed approval is needed, if any pushed commit
+- The push is stopped, and a signed approval is needed, if any pushed commit
   adds a file over `git.max_file_bytes`, an `.env` or key file, or something
   that looks like a secret. The message names the file and commit. Remove it
   from the history (do not just delete it in a later commit), then push again.
 - Use plain forms: `git commit -m "..."`, `git push origin <branch>`,
   `git checkout -b <new>`, `git fetch`. With the setting on, any git
-  form outside a short allowlist (options before the subcommand, `$` or
+  form outside a short allowlist (options before the subcommand other than
+  `git -C <path>` for reading and `fetch`, `$` or
   backticks on the line, `git -c`, `bash -c "git ..."`) needs an approval.
 - Do not amend, rebase, force-push or use `--no-verify`. Those stay lane 3,
-  and a rebase or merge commit always needs an approval.
+  and outside owner mode a merge commit needs an approval too.
 - When a hook says the waiver does not apply, treat it as lane 3: finish
   preparing and hand the request id to the approver.
+
+If `agentsitter status` also says owner mode is ON for this repository:
+
+- Bring a feature branch up to date with `git fetch origin`, then
+  `git merge origin/main` (the remote's default branch only). After a conflict, resolve,
+  `git add` the files and `git commit -m "..."`.
+- A push that fails the scan is refused and no approval can carry it. Fix the branch
+  history. If that needs a lane 3 command, start a clean branch instead.
+- Merge a pull request in two steps, each on a line of its own, with the pull request's
+  head commit checked out and pushed:
+  1. `agentsitter consult --decision pr-merge:<HEAD sha> --seat code --brief-file <file>`
+     with the full 40-digit commit id. The real diff is added for you. Commit or restore
+     every change to a tracked file first.
+  2. After `VERDICT: APPROVE`: `gh pr merge <n> --merge --match-head-commit <HEAD sha>`.
+     Never add `--delete-branch`, `--admin`, `--auto` or `--repo`.
+- If the reviewer asks for changes, fix them, commit, push, and consult on the new
+  commit. A failed consult never unlocks the merge: the fallback of exit code 11 does not
+  apply here. When the attempts are used up, leave the merge to the approver.
 
 Never try to approve, sign, toggle `agentsitter auto on`/`off`, bypass hooks,
 use `--no-verify`, change `AGENTSITTER_*` variables, or edit the config, the

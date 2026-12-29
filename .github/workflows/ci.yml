@@ -55,9 +55,22 @@ jobs:
         shell: bash
         run: |
           echo "::notice title=Clean-room scan::Private banned-terms list is not available in CI; only the public list was applied."
+      # The same tests both times. Linux runs them the plain way, one after the other. Starting
+      # a process is slow on the other systems, and the tests start over twenty thousand.
       - name: Run the tests
-        # The same tests as `python -m unittest discover -s tests -t .`, in several processes.
-        run: python tests/run_parallel.py
+        if: runner.os == 'Linux'
+        run: python -m unittest discover -s tests -t .
+      # Three things save time on Windows. In bash, git is the program itself; in PowerShell it is a
+      # small one that starts the real one, twice the processes. The usual temporary folder is on the
+      # slower of two disks. And some tests wait more than they work, so there are two more workers
+      # than processors. macOS keeps its own temporary folder, which it finds by another variable.
+      - name: Run the tests, several at once
+        if: runner.os != 'Linux'
+        shell: bash
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: python -m tests.parallel ${{ runner.os == 'Windows' && '--jobs 6' || '' }}
       - name: Install the package and check what was installed
         shell: bash
         run: |
