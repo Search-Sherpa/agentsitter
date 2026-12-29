@@ -9,27 +9,26 @@ permissions:
 
 jobs:
   measure:
-    name: all tests, bash, ${{ matrix.python }} no. ${{ matrix.number }}
+    name: which git, machine ${{ matrix.number }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.9", "3.14"]
-        number: [1, 2, 3, 4, 5]
-    env:
-      TEMP: D:\a\_temp
-      TMP: D:\a\_temp
+        number: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
-      - name: Run the tests, several at once
-        shell: bash
-        run: python -m tests.parallel -j 6
+          python-version: "3.14"
       - run: python -m tests.which pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
       - run: python -m tests.which bash
         shell: bash
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
