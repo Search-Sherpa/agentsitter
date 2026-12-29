@@ -48,6 +48,8 @@ class AdvisorOnlyTest(unittest.TestCase):
                 config.load(self.env)
 
     def test_routes_and_nonblocking_checks(self):
+        self.assertIn("pushes are NOT scanned for secrets here", self.cli("status"))
+        self.cli("install-hooks")
         status = self.cli("status")
         for label in ("mode: advisor-only", "builder family: codex", "advisor order: grok, gemini, claude",
                       "refused when a secret is found"):
@@ -134,6 +136,17 @@ class AdvisorOnlyTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("main is a protected branch", result.stderr)
 
+    def test_a_publish_that_would_skip_the_scan_is_refused(self):
+        for command in ("git send-pack origin topic", "git http-push url topic", "git push --no-verify origin topic"):
+            self.cli("check", "--", command, code=codes.APPROVE_REFUSED)
+        self.cli("check", "--", "git push origin topic")  # a repository nobody listed may have no hook
+        settings = json.loads(self.path.read_text(encoding="utf-8"))
+        settings["git"]["autonomous_repositories"] = [str(self.repo)]
+        self.path.write_text(json.dumps(settings), encoding="utf-8")
+        self.cli("check", "--", "git push origin topic", code=codes.APPROVE_REFUSED)
+        self.cli("install-hooks")
+        self.cli("check", "--", "git push origin topic")
+
     def test_a_push_that_cannot_be_scanned_is_refused(self):
         self.pushing()
         cfg = config.load(self.env)
@@ -167,10 +180,12 @@ class AdvisorOnlyTest(unittest.TestCase):
                       "gh api -X POST repos/o/r/merges -f base=main -f head=x",
                       "gh api graphql -f query='mutation { mergePullRequest(input: {}) { clientMutationId } }'",
                       "gh api graphql --input body.json", "gh api graphql -F query=@merge.graphql",
-                      "gh api --input - graphql"):
+                      "gh api --input - graphql", 'gh api graphql -f query="$(cat merge.graphql)"',
+                      'gh api graphql -f query="$QUERY"', "gh api graphql -f query=`cat merge.graphql`",
+                      'gh api graphql -f query="`cat merge.graphql`"'):
             with self.subTest(command=other):
                 self.cli("check", "--", other, code=codes.APPROVE_REFUSED)
-        for reading in ("gh pr view 1", "gh api graphql -f query='query { viewer { login } }'", "gh api repos/o/r/pulls/1"):
+        for reading in ("gh pr view 1", "gh api graphql -f query='query($n: Int!) { viewer { login } }' -F n=1", "gh api repos/o/r/pulls/1"):
             self.cli("check", "--", reading)
         decision = "pr-merge:" + sha
         for verdict, code in (("VERDICT: CHANGES_REQUESTED", codes.CONSULT_REQUIRED), ("VERDICT: APPROVE", codes.OK)):

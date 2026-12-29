@@ -45,7 +45,9 @@ What is still refused:
 
 - a push whose commits may hold a secret (a credential format, a sensitive file name, or a
   new generated-looking value under a secret-like name), and a push that cannot be scanned.
-  This holds with `git.autonomous_feature_branch` on or off;
+  This holds with `git.autonomous_feature_branch` on or off. The scan is the `pre-push` hook,
+  so it covers only repositories where `agentsitter install-hooks` was run. In a repository
+  in owner mode an agent's push is refused while that hook is missing;
 - in a repository in owner mode, `gh pr merge` until another model family has approved the
   exact commit, and every form of it that does not name that commit;
 - edits to protected files, actions against agentsitter itself, and the commands that

@@ -291,6 +291,38 @@ def _pr_merge_outcome(state, cfg, sha, lane, what):
                    "--brief-file <file> and retry. Only `VERDICT: APPROVE` unlocks it.", decision=decision, seat="code")
 
 
+def _merges_unseen(segment):
+    """True for a gh command that merges, or a GraphQL call whose text the shell fills in."""
+    if PR_MERGE.search(segment):
+        return True
+    # In single quotes a `$` is a GraphQL variable. Anywhere else the shell replaces it.
+    # A command in backticks was split off before, which leaves a value that is empty.
+    return bool(re.search(r"\bgraphql\b", segment) and re.search(r"[$`]|=[\x22']?\s*$", re.sub(r"'[^']*'", "''", segment)))
+
+
+def _advisor_only_refusal(live, cwd, cfg, env):
+    """(status, message) for what advisor-only mode still refuses, or None. No signature lifts it."""
+    if any(m.category == "self-protection" or m.rule_id == "env-file-write" for m in live):
+        return "protected", "It touches a protected file or agentsitter itself, and this mode has no approval queue."
+    if any(m.rule_id == "git-plumbing-publish" for m in live):
+        return "unscanned-push", "It publishes without the secret scan. Use a plain `git push`."
+    pushing = any(m.rule_id == "git-push" for m in live)
+    merging = any(m.rule_id == "gh-publish" and _merges_unseen(m.segment) for m in live)
+    if not (pushing or merging) or not gitpolicy.owner_mode(cfg, cwd, env):
+        return None
+    root = lanes.project_root(cwd)
+    if pushing and not hooks.installed(root, "pre-push") and not hooks.stale(root, "pre-push"):
+        return "unscanned-push", ("The pre-push hook that scans for secrets is not installed here. The owner can run "
+                                  "`agentsitter install-hooks` in this repository.")
+    if merging:
+        # The pinned form is judged elsewhere. Any other would merge a commit that nobody reviewed.
+        return "pr-merge-form", ("With the pull request's head commit checked out and pushed, run "
+                                 "`agentsitter consult --decision pr-merge:<sha> --seat code --brief-file <file>`, then "
+                                 "`gh pr merge <number> --merge --match-head-commit <sha>` alone on its line. If this is a "
+                                 "GraphQL query and no merge, put its text on the command line in single quotes.")
+    return None
+
+
 def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     result = lanes.classify(command, cwd, cfg, env=env)
     chdir = _changes_directory(command)
@@ -318,17 +350,10 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     elif cfg["mode"] == "advisor-only" and pr_head:
         outcome = _pr_merge_outcome(state, cfg, pr_head, result.lane, shown)
     elif cfg["mode"] == "advisor-only":
-        if any(m.category == "self-protection" or m.rule_id == "env-file-write" for m in live):
-            outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "protected",
-                              "Protected operation refused. Advisor-only mode has no approval queue.")
-        elif any(m.rule_id == "gh-publish" and PR_MERGE.search(m.segment) for m in live) \
-                and gitpolicy.owner_mode(cfg, cwd, env):
-            # The pinned form is judged above. Any other would merge a commit that nobody reviewed.
-            outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "pr-merge-form",
-                              f"{shown} is refused. With the pull request's head commit checked out and pushed, run "
-                              "`agentsitter consult --decision pr-merge:<sha> --seat code --brief-file <file>`, then "
-                              "`gh pr merge <number> --merge --match-head-commit <sha>` alone on its line. If this is a "
-                              "GraphQL query and no merge, put its text on the command line instead of in a file.")
+        refusal = _advisor_only_refusal(live, cwd, cfg, env)
+        if refusal:
+            status, message = refusal
+            outcome = Outcome(codes.APPROVE_REFUSED, result.lane, status, f"{shown} is refused. {message}")
         else:
             seat = result.seat if any(m.lane == 2 for m in live) else ""
             outcome = Outcome(codes.OK, result.lane, "advisor-only",

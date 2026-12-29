@@ -337,7 +337,10 @@ def cmd_status(args):
         print(f"git hooks to reinstall (written by another interpreter or release): {', '.join(old)}")
     if cfg["mode"] == "advisor-only":
         print("No signed approvals. Lanes are advice. Protected files and terminal-only commands stay refused.")
-        print("Pushes: refused when a secret is found or the scan cannot run; everything else is a warning.")
+        if "pre-push" in present or "pre-push" in old:
+            print("Pushes: refused when a secret is found or the scan cannot run; everything else is a warning.")
+        else:
+            print("WARNING: pushes are NOT scanned for secrets here. Run `agentsitter install-hooks`.")
         if gitpolicy.owner_mode(cfg, os.getcwd(), os.environ):
             print("Pull request merges here: another model family must approve the exact commit first.")
         return codes.OK
