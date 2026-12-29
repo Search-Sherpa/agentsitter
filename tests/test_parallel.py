@@ -95,17 +95,43 @@ class ParallelRunnerTest(unittest.TestCase):
                 @classmethod
                 def setUpClass(cls): raise unittest.SkipTest("none of them")
                 def test_a(self): pass
-            """, "discovered 1 time(s), and ran 0", "Discovered 1 tests, ran 0 ")
+            """, "was discovered, and ran 0 times", "Discovered 1 tests, ran 0 ")
 
-    def test_two_tests_with_one_name(self):
-        """A worker finds a test by its name, so it would run the second one twice and never the first."""
+    def test_a_worker_that_ends_quietly_while_it_has_nothing_to_do(self):
         self.assert_fails("""
+            import threading
             class T(unittest.TestCase):
-                def test_a(self): self.fail()
+                def test_a(self): threading.Timer(0.3, os._exit, args=(0,)).start()
+                def test_b(self): time.sleep(3)
+            """, "a worker ended with exit code 0 after its last test", "Discovered 2 tests, ran 2 ", "problems 1")
+
+    def test_the_very_tests_that_were_discovered_are_run(self):
+        """One with a setting of its own, and the first of two with one name: by name, both would pass."""
+        self.assert_fails("""
+            class Set(unittest.TestCase):
+                wrong = False
+                def test_a(self): self.assertFalse(self.wrong, "words of the setting")
+            class T(unittest.TestCase):
+                def test_a(self): self.fail("words of the first")
             First = T
             class T(unittest.TestCase):
                 def test_a(self): pass
-            """, "PROBLEM: made.test_made.T.test_a\n2 tests have this name")
+            def load_tests(loader, tests, pattern):
+                test = Set("test_a")
+                test.wrong = True
+                return unittest.TestSuite([test, First("test_a"), T("test_a")])
+            """, "words of the setting", "words of the first", "Discovered 3 tests, ran 3 ", "problems 2")
+
+    def test_a_worker_that_discovers_other_tests(self):
+        self.assert_fails("""
+            import multiprocessing
+            class T(unittest.TestCase):
+                def test_b(self): pass
+                if not multiprocessing.parent_process():
+                    def test_a(self): pass
+                else:
+                    def test_c(self): pass
+            """, "its worker found made.test_made.T.test_b in its place", "Discovered 2 tests, ran 0 ")
 
     def test_a_module_that_cannot_be_loaded(self):
         self.assert_fails("import no_such_module_anywhere", "no_such_module_anywhere", "could not be loaded")

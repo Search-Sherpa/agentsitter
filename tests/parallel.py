@@ -2,9 +2,10 @@
 
     python -m tests.parallel [--jobs N]
 
-Each worker process takes one test at a time and reports it before it gets the next one. The run
-passes only if every test that was discovered is reported as run and passed, and every worker ends
-in order. So a worker that dies, says nothing or runs another number of tests fails the run.
+Each worker process discovers the same tests, takes one at a time by its place in that list, and
+reports it before it gets the next one. The run passes only if every test that was discovered is
+reported as run and passed, and every worker signs off and ends in order. So a worker that dies,
+says nothing, finds other tests or runs another number of them fails the run.
 """
 
 import argparse
@@ -17,40 +18,52 @@ import unittest
 from multiprocessing import connection
 
 LIMIT = 300  # seconds for one test; the slowest take well under one minute
+SIGNED_OFF = "signed off"
 
 
-def names_in(suite):
-    for item in suite:
-        if isinstance(item, unittest.TestSuite):
-            yield from names_in(item)
-        else:
-            yield item.id()
+def discover(start, top):
+    """The tests that `unittest discover` runs, in its order, and what could not be loaded."""
+    def tests_in(suite):
+        for item in suite:
+            if isinstance(item, unittest.TestSuite):
+                yield from tests_in(item)
+            else:
+                yield item
+    loader = unittest.TestLoader()
+    return list(tests_in(loader.discover(start, top_level_dir=top))), loader.errors
 
 
-def work(pipe):
-    """In a worker: run each test whose name arrives, until None does, and report each one."""
+def work(pipe, start, top):
+    """In a worker: run each test whose place and name arrive, until None does, and report each one."""
+    tests, _ = discover(start, top)
     while True:
-        name = pipe.recv()
-        if name is None:
+        given = pipe.recv()
+        if given is None:
+            pipe.send(SIGNED_OFF)
             return
+        place, name = given
+        test, tests[place] = tests[place], None  # let go of what a test leaves on itself
+        if test.id() != name:
+            pipe.send((0, [f"its worker found {test.id()} in its place"], [], 0.0))
+            continue
         result, began = unittest.TestResult(), time.monotonic()
-        unittest.TestLoader().loadTestsFromName(name).run(result)
+        unittest.TestSuite([test]).run(result)
         problems = [f"{test}\n{text}" for test, text in result.errors + result.failures]
         problems += [f"{test}\npassed, and was expected to fail" for test in result.unexpectedSuccesses]
         pipe.send((result.testsRun, problems, [why for _, why in result.skipped], time.monotonic() - began))
 
 
 class Worker:
-    def __init__(self, context):
+    def __init__(self, context, start, top):
         self.pipe, theirs = context.Pipe()
-        self.process = context.Process(target=work, args=(theirs,), daemon=True)
+        self.process = context.Process(target=work, args=(theirs, start, top), daemon=True)
         self.process.start()
         theirs.close()
 
-    def give(self, name, limit):
-        self.name, self.limit, self.deadline = name, limit, time.monotonic() + limit
+    def give(self, place, name, limit):
+        self.place, self.name, self.limit, self.deadline = place, name, limit, time.monotonic() + limit
         try:
-            self.pipe.send(name)
+            self.pipe.send((place, name))
         except OSError:
             pass  # it has died; report() says so
 
@@ -72,23 +85,26 @@ class Worker:
 
     def finish(self):
         """End a worker that has nothing left to do. Returns what went wrong, if anything did."""
+        last = None
         try:
             self.pipe.send(None)
-        except OSError:
-            pass  # it has died, and its exit code says how
+            if self.pipe.poll(60):
+                last = self.pipe.recv()
+        except (EOFError, OSError):
+            pass  # it has died, perhaps with exit code 0
         self.process.join(60)
         if self.process.exitcode is None:
             self.process.kill()
             return "a worker did not end after its last test"
-        if self.process.exitcode:
+        if self.process.exitcode or last != SIGNED_OFF:
             return f"a worker ended with exit code {self.process.exitcode} after its last test"
         return None
 
 
-def run(names, jobs, limit, say=print):
-    """Run the named tests. Returns True if all of them ran, and all is well."""
+def run(names, start, top, jobs, limit, say=print):
+    """Run the tests that were discovered under these names. Returns True if all is well."""
     context = multiprocessing.get_context("spawn")
-    began, waiting, idle, busy = time.monotonic(), collections.deque(names), [], []
+    began, waiting, idle, busy = time.monotonic(), collections.deque(enumerate(names)), [], []
     ran, skipped, times, bad = collections.Counter(), collections.Counter(), [], []
 
     def problem(what, text):
@@ -97,8 +113,8 @@ def run(names, jobs, limit, say=print):
 
     while waiting or busy:
         while waiting and len(busy) < jobs:
-            worker = idle.pop() if idle else Worker(context)
-            worker.give(waiting.popleft(), limit)
+            worker = idle.pop() if idle else Worker(context, start, top)
+            worker.give(*waiting.popleft(), limit)
             busy.append(worker)
         connection.wait([end for worker in busy for end in (worker.pipe, worker.process.sentinel)], timeout=1)
         for worker in list(busy):
@@ -111,7 +127,7 @@ def run(names, jobs, limit, say=print):
                 continue
             count, problems, reasons, took = report
             idle.append(worker)
-            ran[worker.name] += count
+            ran[worker.place] += count
             skipped.update(reasons)
             times.append((took, worker.name))
             for text in problems:
@@ -120,11 +136,9 @@ def run(names, jobs, limit, say=print):
         trouble = worker.finish()
         if trouble:
             problem("a worker", trouble)
-    for name, count in collections.Counter(names).items():
-        if count != 1:
-            problem(name, f"{count} tests have this name, so a worker cannot tell which one to run")
-        if ran[name] != count:
-            problem(name, f"discovered {count} time(s), and ran {ran[name]}")
+    for place, name in enumerate(names):
+        if ran[place] != 1:
+            problem(name, f"was discovered, and ran {ran[place]} times")
     if not names:
         problem("the suite", "no test was discovered")
 
@@ -149,13 +163,12 @@ def main(argv=None):
     if chosen.jobs < 1:
         parser.error("--jobs must be 1 or more")
     sys.stdout.reconfigure(errors="backslashreplace", line_buffering=True)
-    loader = unittest.TestLoader()
-    names = list(names_in(loader.discover(chosen.start, top_level_dir=chosen.top)))
-    if loader.errors:
-        print("\n".join(loader.errors))
+    tests, errors = discover(chosen.start, chosen.top)
+    if errors:
+        print("\n".join(errors))
         print("FAILED: some tests could not be loaded")
         return 1
-    return 0 if run(names, chosen.jobs, chosen.limit) else 1
+    return 0 if run([test.id() for test in tests], chosen.start, chosen.top, chosen.jobs, chosen.limit) else 1
 
 
 if __name__ == "__main__":
