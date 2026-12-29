@@ -105,22 +105,30 @@ class ParallelRunnerTest(unittest.TestCase):
                 def test_b(self): time.sleep(3)
             """, "a worker ended with exit code 0 after its last test", "Discovered 2 tests, ran 2 ", "problems 1")
 
-    def test_the_very_tests_that_were_discovered_are_run(self):
-        """One with a setting of its own, and the first of two with one name: by name, both would pass."""
+    def test_the_very_test_that_was_discovered_is_run(self):
+        """It has a setting of its own, and one made again from its name would pass."""
         self.assert_fails("""
-            class Set(unittest.TestCase):
+            class T(unittest.TestCase):
                 wrong = False
                 def test_a(self): self.assertFalse(self.wrong, "words of the setting")
-            class T(unittest.TestCase):
-                def test_a(self): self.fail("words of the first")
-            First = T
-            class T(unittest.TestCase):
-                def test_a(self): pass
             def load_tests(loader, tests, pattern):
-                test = Set("test_a")
+                test = T("test_a")
                 test.wrong = True
-                return unittest.TestSuite([test, First("test_a"), T("test_a")])
-            """, "words of the setting", "words of the first", "Discovered 3 tests, ran 3 ", "problems 2")
+                return unittest.TestSuite([test])
+            """, "words of the setting", "Discovered 1 tests, ran 1 ", "problems 1")
+
+    def test_two_tests_with_one_name(self):
+        """Each worker has them in another order here, so both run the one that passes."""
+        self.assert_fails("""
+            import multiprocessing
+            class T(unittest.TestCase):
+                wrong = False
+                def test_a(self): self.assertFalse(self.wrong)
+            def load_tests(loader, tests, pattern):
+                pair = [T("test_a"), T("test_a")]
+                pair[multiprocessing.current_process().name.endswith("-1")].wrong = True
+                return unittest.TestSuite(pair)
+            """, "PROBLEM: made.test_made.T.test_a\n2 tests have this name", "Discovered 2 tests, ran 2 ", "problems 1")
 
     def test_a_worker_that_discovers_other_tests(self):
         self.assert_fails("""

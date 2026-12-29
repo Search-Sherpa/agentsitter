@@ -4,8 +4,8 @@
 
 Each worker process discovers the same tests, takes one at a time by its place in that list, and
 reports it before it gets the next one. The run passes only if every test that was discovered is
-reported as run and passed, and every worker signs off and ends in order. So a worker that dies,
-says nothing, finds other tests or runs another number of them fails the run.
+reported as run and passed, no two have one name, and every worker signs off and ends in order. So
+a worker that dies, says nothing, finds other tests or runs another number of them fails the run.
 """
 
 import argparse
@@ -139,6 +139,9 @@ def run(names, start, top, jobs, limit, say=print):
     for place, name in enumerate(names):
         if ran[place] != 1:
             problem(name, f"was discovered, and ran {ran[place]} times")
+    for name, count in collections.Counter(names).items():
+        if count > 1:  # the workers could each discover them in another order, and miss one
+            problem(name, f"{count} tests have this name, and only a name of its own tells a test apart")
     if not names:
         problem("the suite", "no test was discovered")
 
