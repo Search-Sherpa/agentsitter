@@ -114,13 +114,6 @@ class AcceptTest(Supervised):
 class RefuseTest(Supervised):
     """Every failure, and every missing piece of evidence, ends in something other than `done`."""
 
-    on_windows_ci = {
-        "test_a_failing_check", "test_a_secret_never_stays_on_the_run_branch", "test_a_nested_repository_is_not_accepted",
-        "test_read_only_files_folders_and_links_can_move_to_another_drive",
-        "test_a_repository_without_a_commit_does_not_stop_the_run", "test_reviews_that_are_not_a_plain_approval",
-        "test_a_file_that_is_ignored_only_by_the_rejected_work_is_kept",
-        "test_an_ignored_file_in_the_place_of_a_tracked_one_is_kept"}
-
     def one(self, status, sessions, reviews=(), word="", parked=True, **fields):
         self.sessions, self.reviews = list(sessions), list(reviews)
         code = self.launch(self.manifest(("t1", [], {"max_retries": 0, **fields})))
@@ -460,7 +453,6 @@ class TamperTest(Supervised):
 
 
 class InfrastructureTest(Supervised):
-    on_windows_ci = {"test_a_builder_that_does_nothing_is_tried_again_later_and_costs_no_retry", "test_no_time_left"}
     fake_clock = True
 
     def test_a_builder_that_does_nothing_is_tried_again_later_and_costs_no_retry(self):

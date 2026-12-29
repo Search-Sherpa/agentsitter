@@ -14,6 +14,7 @@ Tests on several processors.
   which still works, several at once. It fails when the tests that ran are not the tests that were
   discovered, and when a worker process dies or reports nothing. The Windows and macOS jobs in
   CI use it, because the Windows ones had reached their time limit.
+- The Windows jobs in CI run every test for Windows. They used to leave out 73 slow ones.
 
 Owner mode for repositories you list.
 
