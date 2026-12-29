@@ -60,7 +60,7 @@ def nothing(worktree, **_):
 
 
 # Every run here starts some sixty processes. The Windows machines in CI are too slow at that to do
-# it all within the job's time limit, so there a class can name the tests that matter for Windows:
+# it all in a few minutes, so there a class can name the tests that matter for Windows:
 # processes, files and signals, and a sample of the rest. All tests run everywhere else.
 WINDOWS_CI = os.name == "nt" and bool(os.environ.get("CI"))
 

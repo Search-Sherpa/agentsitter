@@ -8,6 +8,13 @@ any release may change behaviour.
 
 Development version, not a release. It holds what is on `main` since 0.2.1.
 
+Tests on several processors.
+
+- New `python -m tests.parallel` runs the same tests as `python -m unittest discover -s tests -t .`,
+  which still works, several at once. It fails when the tests that ran are not the tests that were
+  discovered, and when a worker process dies or reports nothing. The Windows and macOS jobs in
+  CI use it, because the Windows ones had reached their time limit.
+
 Owner mode for repositories you list.
 
 - New `git.autonomous_repositories` (default `[]`): absolute paths of main checkouts.
