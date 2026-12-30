@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agentsitter import codes, config, consult, hooks, state
+from agentsitter import codes, config, consult, enforce, hooks, state
 from . import helpers
 
 
@@ -150,10 +150,58 @@ class AdvisorOnlyTest(unittest.TestCase):
     def test_a_push_that_cannot_be_scanned_is_refused(self):
         self.pushing()
         cfg = config.load(self.env)
+        # In process, so the repository that is asked is the one these tests lie in: a CI clone is shallow.
         with mock.patch.object(hooks.gitpolicy, "scan", side_effect=hooks.gitscan.ScanError("no answer")), \
+                mock.patch.object(hooks.gitpolicy, "out_of_sight", return_value=""), \
                 mock.patch.object(sys, "stderr", io.StringIO()) as said:
             self.assertEqual(hooks.git_hook("pre-push", ["origin", "x"], "a b c d\n", cfg, self.env), codes.PUSH_REFUSED)
-        self.assertIn("could not run", said.getvalue())
+        self.assertIn("could not run: no answer", said.getvalue())
+
+    def test_a_push_that_publishes_more_than_the_scan_sees_is_refused(self):
+        self.pushing()
+        self.commit("a.txt", "a\n")
+        for key, value in (("push.recurseSubmodules", "on-demand"), ("submodule.recurse", "true")):
+            with self.subTest(key=key):
+                helpers.git(self.repo, "config", key, value)
+                result = self.push()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not run: push.recurseSubmodules", result.stderr)
+                helpers.git(self.repo, "config", "--unset", key)
+        for option in ("--recurse-submodules=on-demand", "--recurse-submodules=only", "--recurse-submodules on-demand"):
+            self.cli("check", "--", f"git push {option} origin topic", code=codes.APPROVE_REFUSED)
+        for option in ("--recurse-submodules=check", "--recurse-submodules=no", "--no-recurse-submodules"):
+            self.cli("check", "--", f"git push {option} origin topic")
+        shallow = self.repo / ".git" / "shallow"
+        shallow.write_text(helpers.git(self.repo, "rev-parse", "HEAD").stdout, encoding="ascii")
+        result = self.push()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("this repository is shallow", result.stderr)
+        shallow.unlink()
+        self.assertEqual(self.push().returncode, 0)
+
+    def test_a_push_or_merge_is_judged_by_the_repository_it_acts_on(self):
+        settings = json.loads(self.path.read_text(encoding="utf-8"))
+        settings["git"]["autonomous_repositories"] = [str(self.repo)]
+        self.path.write_text(json.dumps(settings), encoding="utf-8")
+        outside = self.home / "outside"
+        outside.mkdir()
+        cfg, there = config.load(self.env), self.repo.as_posix()
+
+        def code(command):
+            return enforce.check_command(command, str(outside), cfg, self.env, self.st).code
+
+        pushes = (f"git -C {there} push origin topic", f"cd {there} && git push origin topic", "cd ../repo && git push",
+                  f"git --git-dir={there}/.git push origin topic", f"git --git-dir {there}/.git push origin topic")
+        merges = (f"cd {there} && gh pr merge 1 --merge", "cd ../repo; gh api -X PUT repos/o/r/pulls/1/merge")
+        for command in pushes + merges:
+            with self.subTest(command=command):
+                self.assertEqual(code(command), codes.APPROVE_REFUSED)
+        self.cli("install-hooks")
+        for command in pushes + ("git push origin topic", "gh pr merge 1 --merge"):
+            with self.subTest(command=command, hook="installed"):
+                self.assertEqual(code(command), codes.OK)
+        for command in merges:
+            self.assertEqual(code(command), codes.APPROVE_REFUSED)
 
     def test_a_large_file_and_a_protected_branch_only_warn(self):
         settings = json.loads(self.path.read_text(encoding="utf-8"))

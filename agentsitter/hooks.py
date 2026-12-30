@@ -219,12 +219,16 @@ def _refuse_push(st, reason, advice):
 def _advise(name, argv, stdin_text, cfg, env):
     """Advisor-only mode. A secret, or a push that could not be checked for one, is refused.
     Everything else goes through, with a warning where a branch rule would have stopped it."""
-    if name == "pre-push" and not (stdin_text or "").strip():
-        return codes.OK
     st = state_mod.for_project(lanes.project_root(os.getcwd()), env)
     findings = None
     if name == "pre-push":
         try:
+            # Before the updates are read: a push with none of its own can still push submodules.
+            unseen = gitpolicy.out_of_sight(gitscan.Git())
+            if unseen:
+                raise gitscan.ScanError(unseen)
+            if not (stdin_text or "").strip():
+                return codes.OK
             findings = gitpolicy.scan(argv, stdin_text, cfg)
         except gitscan.ScanError as exc:
             return _refuse_push(st, f"the secret scan could not run: {exc}", " Fix that, then push again.")

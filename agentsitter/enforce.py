@@ -304,20 +304,68 @@ def _merges_unseen(segment):
     return bool(re.search(r"\bapi\b.*(?<!-[fFHqt])\s\x22?\$\{?\w*\}?\x22?(?:\s|$)", seen, re.S))
 
 
-def _advisor_only_refusal(live, cwd, cfg, env):
+def _pushes_submodules(segment):
+    """True for a `git push` told on the command line to push submodules too. Its hook is not told."""
+    _, args, _ = lanes._command_and_args(segment)
+    for index, arg in enumerate(args):
+        option, given, value = arg.partition("=")
+        if option.startswith("--recurse-s") and (value if given else "".join(args[index + 1:index + 2])) not in ("no", "check"):
+            return True
+    return False
+
+
+def _acted_on(command, cwd):
+    """The folders that git and gh on this line work in, as far as its text shows them: a `cd`
+    before them, and git's own -C and --git-dir. A path that only the shell knows is not followed."""
+    def step(folder, path):
+        path = os.path.expanduser(path)
+        if os.name == "nt":
+            path = re.sub(r"^/([A-Za-z])(?=/|$)", r"\1:/", path)  # as Git Bash writes a drive
+        there = os.path.join(folder, path)
+        return there if os.path.isdir(there) else folder
+
+    here, folders = str(cwd), []
+    for segment in lanes.split_segments(lanes.strip_heredocs(command)):
+        word, args, _ = lanes._command_and_args(segment)
+        if word in lanes.CHDIR_WORDS:
+            here = step(here, next((arg for arg in args if not arg.startswith("-")), ""))
+        elif word == "gh":
+            folders.append(here)
+        elif word == "git":
+            folder, git_dir, index = here, "", 0
+            while index < len(args) and args[index].startswith("-"):
+                option, given, value = args[index].partition("=")
+                if not given and option in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+                    index += 1
+                    value = "".join(args[index:index + 1])
+                if option == "-C":
+                    folder = step(folder, value)
+                elif option == "--git-dir":
+                    git_dir = value
+                index += 1
+            folders.append(step(folder, git_dir) if git_dir else folder)
+    return list(dict.fromkeys(folders)) or [str(cwd)]
+
+
+def _advisor_only_refusal(live, command, cwd, cfg, env):
     """(status, message) for what advisor-only mode still refuses, or None. No signature lifts it."""
     if any(m.category == "self-protection" or m.rule_id == "env-file-write" for m in live):
         return "protected", "It touches a protected file or agentsitter itself, and this mode has no approval queue."
     if any(m.rule_id == "git-plumbing-publish" for m in live):
         return "unscanned-push", "It publishes without the secret scan. Use a plain `git push`."
-    pushing = any(m.rule_id == "git-push" for m in live)
+    pushes = [m for m in live if m.rule_id == "git-push"]
+    if any(_pushes_submodules(m.segment) for m in pushes):
+        return "unscanned-push", "It also pushes submodules, which the secret scan does not see. Push each on its own."
     merging = any(m.rule_id == "gh-publish" and _merges_unseen(m.segment) for m in live)
-    if not (pushing or merging) or not gitpolicy.owner_mode(cfg, cwd, env):
+    if not (pushes or merging):
         return None
-    root = lanes.project_root(cwd)
-    if pushing and not hooks.installed(root, "pre-push") and not hooks.stale(root, "pre-push"):
-        return "unscanned-push", ("The pre-push hook that scans for secrets is not installed here. The owner can run "
-                                  "`agentsitter install-hooks` in this repository.")
+    owned = [folder for folder in _acted_on(command, cwd) if gitpolicy.owner_mode(cfg, folder, env)]
+    if not owned:
+        return None
+    roots = [lanes.project_root(folder) for folder in owned]
+    if pushes and not all(hooks.installed(root, "pre-push") or hooks.stale(root, "pre-push") for root in roots):
+        return "unscanned-push", ("The pre-push hook that scans for secrets is not installed in that repository. The owner "
+                                  "can run `agentsitter install-hooks` there.")
     if merging:
         # The pinned form is judged elsewhere. Any other would merge a commit that nobody reviewed.
         return "pr-merge-form", ("With the pull request's head commit checked out and pushed, run "
@@ -354,7 +402,7 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     elif cfg["mode"] == "advisor-only" and pr_head:
         outcome = _pr_merge_outcome(state, cfg, pr_head, result.lane, shown)
     elif cfg["mode"] == "advisor-only":
-        refusal = _advisor_only_refusal(live, cwd, cfg, env)
+        refusal = _advisor_only_refusal(live, command, cwd, cfg, env)
         if refusal:
             status, message = refusal
             outcome = Outcome(codes.APPROVE_REFUSED, result.lane, status, f"{shown} is refused. {message}")

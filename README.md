@@ -47,18 +47,23 @@ What is still refused:
   new generated-looking value under a secret-like name), and a push that cannot be scanned.
   This holds with `git.autonomous_feature_branch` on or off. The scan is the `pre-push` hook,
   so it covers only repositories where `agentsitter install-hooks` was run. In a repository
-  in owner mode an agent's push is refused while that hook is missing;
+  in owner mode an agent's push is refused while that hook is missing. A push from a shallow
+  repository, or one that would push submodules as well, counts as one that cannot be scanned;
 - in a repository in owner mode, `gh pr merge` until another model family has approved the
   exact commit, and every form of it that does not name that commit;
 - edits to protected files, actions against agentsitter itself, and the commands that
   belong to a person's own terminal.
 
-What only warns or runs: files over `git.max_file_bytes` (their content is still scanned), pushes to a protected branch,
-force pushes, rebases, publishing, deploying and deleting. **Agentsitter does not guard
-those in this mode.** Keep branch protection on at the remote, and keep your own rules for
-what an agent may publish. Lanes, checks and checkpoints are advice, and the stop hook lets
-the session end. Budgets still apply, and only a person at a terminal can reset them.
-Supervised runs need governed mode.
+What only warns or runs: files over `git.max_file_bytes` (their content is still scanned),
+pushes to a protected branch, force pushes, rebases, publishing, deploying and deleting.
+**Agentsitter does not guard those in this mode.** Keep branch protection on at the remote,
+and keep your own rules for what an agent may publish. Lanes, checks and checkpoints are
+advice, and the stop hook lets the session end. Budgets still apply, and only a person at a
+terminal can reset them. Supervised runs need governed mode.
+
+Which repository a command acts on is read from its text: the current directory, a `cd`
+before it, and git's `-C` or `--git-dir`. A path in a variable, or `gh --repo` from
+elsewhere, is not followed.
 
 The rest of this document describes governed mode unless it says otherwise.
 
