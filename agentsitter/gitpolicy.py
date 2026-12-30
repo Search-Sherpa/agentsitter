@@ -195,6 +195,29 @@ def _updates(stdin_text):
     return updates
 
 
+class Finding(str):
+    """What the scan says about one file. `secret` is False when the file is only too large."""
+    secret = True
+
+
+def _finding(where, found):
+    finding = Finding(f"{where}: {found}")
+    finding.secret = not found.startswith(gitscan.SIZE_LABEL)  # the label comes first, before any path
+    return finding
+
+
+def out_of_sight(git):
+    """Why a push from this repository can publish what the scan does not see, or ""."""
+    recurse = _config_value(git, "push.recurseSubmodules")
+    if recurse is None:
+        recurse = _config_value(git, "submodule.recurse", boolean=True) or "false"
+    if recurse.lower() not in ("no", "false", "check", "0", "off"):
+        return "push.recurseSubmodules or submodule.recurse would also push submodules, which the hook cannot see"
+    if text(git.run(["rev-parse", "--is-shallow-repository"]).stdout) != "false":
+        return "this repository is shallow, so its history cannot show everything a push would send"
+    return ""
+
+
 def scan(argv, stdin_text, cfg):
     """What the secret and size scan finds in the commits a push would publish, over all its updates.
 
@@ -204,7 +227,7 @@ def scan(argv, stdin_text, cfg):
     try:
         for local_ref, local_sha, remote_ref, remote_sha in _updates(stdin_text):
             if not gitscan.is_zero(local_sha):  # a deletion publishes nothing
-                found += [f"{local_ref} -> {remote_ref}: {finding}" for finding in
+                found += [_finding(f"{local_ref} -> {remote_ref}", finding) for finding in
                           gitscan.scan_push(git, local_sha, remote_sha, cfg["git"]["max_file_bytes"], url)]
     except gitscan.ScanError:
         raise
@@ -226,13 +249,9 @@ def _push(git, argv, stdin_text, cfg, findings):
         return False, "the push target is not a remote named in git.allowed_remotes (a URL never is)"
     if remote not in text(git.run(["remote"]).stdout).split():
         return False, f"{remote} is listed but is not a configured remote of this repository"
-    recurse = _config_value(git, "push.recurseSubmodules")
-    if recurse is None:
-        recurse = _config_value(git, "submodule.recurse", boolean=True) or "false"
-    if recurse.lower() not in ("no", "false", "check", "0", "off"):
-        return False, "push.recurseSubmodules or submodule.recurse would also push submodules, which the hook cannot see"
-    if text(git.run(["rev-parse", "--is-shallow-repository"]).stdout) != "false":
-        return False, "this repository is shallow, so its history cannot show everything a push would send"
+    unseen = out_of_sight(git)
+    if unseen:
+        return False, unseen
     updates = _updates(stdin_text)
     if not updates:
         return False, "the push names no ref update"

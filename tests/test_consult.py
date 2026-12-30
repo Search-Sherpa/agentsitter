@@ -155,12 +155,12 @@ class ConsultCommandTest(Base):
         done = self.consult(self.env())
         self.assertEqual(done.returncode, codes.OK, done.stderr)
         self.assertIn("VERDICT: Option A", done.stdout)
-        self.assertEqual(self.stub_calls(), ["codex"])
+        self.assertEqual(self.stub_calls(), ["grok"])
         receipt = json.loads(self.receipts()[0].read_text(encoding="utf-8"))
-        self.assertEqual((receipt["decision"], receipt["advisor"], receipt["builder"]), ("d1", "codex", "claude"))
+        self.assertEqual((receipt["decision"], receipt["advisor"], receipt["builder"]), ("d1", "grok", "claude"))
 
     def test_routing_follows_the_builder_family(self):
-        expected = {"claude": "codex", "gemini": "codex", "codex": "grok", "grok": "codex"}
+        expected = {"claude": "grok", "gemini": "grok", "codex": "grok", "grok": "gemini"}
         for builder, advisor in expected.items():
             with self.subTest(builder=builder):
                 done = self.consult(self.env(family=builder), f"d-{builder}")
@@ -185,7 +185,7 @@ class ConsultCommandTest(Base):
     def test_a_session_marker_alone_identifies_the_builder(self):
         done = self.consult(self.env(family=None, CLAUDECODE="1"))
         self.assertEqual(done.returncode, codes.OK, done.stderr)
-        self.assertEqual(self.stub_calls(), ["codex"])
+        self.assertEqual(self.stub_calls(), ["grok"])
 
     def test_narration_without_a_verdict_is_not_a_review(self):
         done = self.consult(self.env(stub_mode="narration"))
@@ -203,7 +203,56 @@ class ConsultCommandTest(Base):
         self.assertEqual(self.consult(env).returncode, codes.CONSULT_FAILED)
         third = self.consult(self.env())
         self.assertEqual(third.returncode, codes.BUDGET_EXHAUSTED, third.stderr)
-        self.assertEqual(len(self.stub_calls()), 2)
+        self.assertEqual(self.stub_calls(), ["grok", "agy", "codex"] * 2, "one attempt is one pass down the order")
+
+    def answering(self, **modes):
+        """Stub CLIs that each answer in a mode of their own, first on PATH."""
+        folder = self.tmp / "answers"
+        folder.mkdir(exist_ok=True)
+        for name, mode in modes.items():
+            script = folder / name
+            script.write_text(f'#!/usr/bin/env bash\nSTUB_MODE={mode} exec bash "{(helpers.STUBS / name).as_posix()}" "$@"\n',
+                              encoding="utf-8")
+            script.chmod(0o755)
+        env = self.env()
+        env["PATH"] = str(folder) + os.pathsep + env["PATH"]
+        return env
+
+    def test_the_next_advisor_is_asked_when_one_gives_no_verdict(self):
+        done = self.consult(self.answering(grok="fail", agy="narration", codex="approve"))
+        self.assertEqual(done.returncode, codes.OK, done.stderr)
+        self.assertEqual(self.stub_calls(), ["grok", "agy", "codex"])
+        self.assertIn("grok gave no verdict (failed); asking the next advisor", done.stderr)
+        self.assertIn("gemini gave no verdict (no_verdict); asking the next advisor", done.stderr)
+        [receipt] = [json.loads(path.read_text(encoding="utf-8")) for path in self.receipts()]
+        self.assertEqual((receipt["advisor"], receipt["verdict"]), ("codex", "VERDICT: APPROVE"))
+        records = consult_state(self.work, self.env()).records("consults")
+        self.assertEqual([r.get("follows") for r in records], [None, "grok", "gemini"])
+
+    def test_a_verdict_that_rejects_ends_the_turn(self):
+        done = self.consult(self.answering(grok="changes", agy="approve", codex="approve"))
+        self.assertIn("CHANGES_REQUESTED", done.stdout)
+        self.assertEqual(self.stub_calls(), ["grok"], "nobody may ask on until someone agrees")
+
+    def test_a_named_advisor_or_a_seat_of_its_own_is_the_only_one_asked(self):
+        env = self.answering(grok="fail", agy="approve", codex="fail")
+        self.assertEqual(self.consult(env, "d1", "code", "--advisor", "codex").returncode, codes.CONSULT_FAILED)
+        self.assertEqual(self.stub_calls(), ["codex"])
+        own = self.env(stub_mode="fail", config_override={"seats": {"claude": {"code": {"advisor": "codex"}}}})
+        self.assertEqual(self.consult(own, "d2").returncode, codes.CONSULT_FAILED)
+        self.assertEqual(self.stub_calls(), ["codex"] * 2)
+
+    def test_the_window_cap_holds_on_the_way_down_the_order(self):
+        env = self.env(stub_mode="fail", config_override={"budget": {"per_window": 2}})
+        self.assertEqual(self.consult(env).returncode, codes.CONSULT_FAILED)
+        self.assertEqual(self.stub_calls(), ["grok", "agy"])
+
+    def test_the_order_names_known_families_once_each(self):
+        for order in ([], ["grok"], ["grok", "grok"], ["grok", "llama"], "grok", None, ["grok", 1], [["grok"], "codex"]):
+            with self.subTest(order=order), self.assertRaises(config.ConfigError):
+                config.validate(config.merge(config.defaults(), {"advisor_order": order}))
+        for builder in config.FAMILIES:
+            self.assertNotIn(builder, consult.order(config.defaults(), builder))
 
     def test_the_window_budget_stops_further_consults(self):
         env = self.env(config_override={"budget": {"per_window": 3}})
@@ -312,7 +361,8 @@ class ConsultCommandTest(Base):
         self.assertEqual(self.started_in(cwd=named), os.path.realpath(named))
         # The wrapper is told the full path: a relative one would be looked up from that folder again.
         given = self.tmp / "args.log"
-        done = helpers.cli(["consult", "--decision", "d1", "--seat", "ux", "--brief-file", str(self.brief), "--cwd", "plain"],
+        done = helpers.cli(["consult", "--decision", "d1", "--seat", "ux", "--brief-file", str(self.brief), "--cwd", "plain",
+                            "--advisor", "gemini"],
                            self.env(STUB_ARGS_LOG=str(given)), self.work)
         self.assertEqual(done.returncode, codes.OK, done.stderr)
         words = given.read_text(encoding="utf-8").splitlines()

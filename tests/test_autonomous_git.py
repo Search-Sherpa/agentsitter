@@ -22,6 +22,7 @@ from . import helpers
 
 BLOCK = 2  # agent-harness hook protocol: exit 2 blocks
 ZERO = "0" * 40
+ASSIGNMENT = "auth_token: " + "AbCdEfGhIj1234567890xyz"
 
 
 def fake_github():
@@ -1039,6 +1040,34 @@ class FailClosedTest(Fixture):
     def test_a_clean_feature_push_is_allowed(self):
         allowed, reason = self.decide(self.line())
         self.assertTrue(allowed, reason)
+
+    def test_the_name_of_a_variable_is_not_the_secret_it_holds(self):
+        self.assertEqual(gitscan.content_findings(b'"app_password": "MYSHOP4U_WP_APP_PASS"'), [])
+        self.assertTrue(gitscan.content_findings(b'"app_password": "' + b"Q7ZK2M_9XWPLT4" + b'VBNRC8HD"'))
+        # Many short groups with digits in them are a generated key, not words.
+        self.assertTrue(gitscan.content_findings(b'"license_secret": "' + b"X7K9_Q2M4_R8T1" + b'_W5Z3_P6N0_B4V7"'))
+
+    def test_unchanged_heuristic_line_is_discounted_only_for_a_push(self):
+        line = ASSIGNMENT + "\n"
+        self.assertEqual(self.commit("a.txt", line).returncode, 0)
+        base = self.head()
+        self.assertEqual(self.commit("a.txt", "new text\n" + line).returncode, 0)
+        self.assertTrue(self.decide(self.line(remote=base))[0])
+        self.assertTrue(gitscan.scan_commit_range(gitscan.Git(), base, self.head(), 4096))
+        self.assertFalse(self.decide(self.line())[0])  # introduced within this push
+        self.assertEqual(self.commit("b.txt", "new text\n" + line).returncode, 0)
+        self.assertFalse(self.decide(self.line(remote=base))[0])  # same blob at a new path
+
+    def test_repeated_or_changed_assignment_and_known_tokens_still_count(self):
+        line = ASSIGNMENT + "\n"
+        for initial, updated in [(line, line * 2), (line, line.replace("xyz", "abc")),
+                                 (fake_stripe(), "more\n" + fake_stripe())]:
+            self.assertEqual(self.commit("a.txt", initial).returncode, 0)
+            base = self.head()
+            self.assertEqual(self.commit("a.txt", updated).returncode, 0)
+            self.assertFalse(self.decide(self.line(remote=base))[0])
+            self.assertEqual(self.commit("a.txt", "removed\n").returncode, 0)
+            self.assertFalse(self.decide(self.line(remote=base))[0])
 
     def test_the_setting_off_allows_nothing(self):
         cfg = config.merge(self.cfg, {"git": {"autonomous_feature_branch": False}})

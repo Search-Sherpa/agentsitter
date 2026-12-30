@@ -22,8 +22,8 @@ class ExampleConfigTest(unittest.TestCase):
         advisor, model, timeout = consult.route(self.load(), "claude", "architecture")
         self.assertEqual(advisor, "gemini")
         self.assertTrue(model.startswith("gemini-"), model)
-        # The other seats keep the defaults the override did not touch.
-        self.assertEqual(consult.route(self.load(), "claude", "code")[0], "codex")
+        # The other seats keep the advisor order.
+        self.assertEqual(consult.route(self.load(), "claude", "code")[0], "grok")
 
     def test_the_example_extra_rule_is_lane_3(self):
         with tempfile.TemporaryDirectory() as tmp:

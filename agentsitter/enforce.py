@@ -18,6 +18,10 @@ from pathlib import Path
 
 from . import codes, consult, gate, gitallow, gitpolicy, gitscan, hooks, lanes, prmerge
 
+# Every way gh has to merge: the command, the REST paths, the GraphQL calls by name, and a GraphQL
+# call whose text is in a file or on stdin, where nobody can see here what it does.
+PR_MERGE = re.compile(r"\bpr\b.*\bmerge\b|/merges?\b|PullRequestAutoMerge|mergePullRequest|mergeBranch"
+                      r"|enqueuePullRequest|\bgraphql\b.*(?:--input\b|=[\x22']?@)|(?:--input\b|=[\x22']?@).*\bgraphql\b", re.I | re.S)
 RUN_PREFIX = re.compile(
     # agent-babysitter and babysitter are the pre-0.2.0 names.
     r"""^\s*(?:(?:agentsitter|(?:agent-)?babysitter)(?:\.exe)?|(?:"[^"]*python[^"]*"|'[^']*python[^']*'|\S*python\S*)\s+-m\s+(?:agentsitter|agent_babysitter))\s+run\s+--(?:\s+|$)""",
@@ -276,8 +280,7 @@ def _pr_merge_outcome(state, cfg, sha, lane, what):
     if prmerge.approved(consult._receipt_path(state, decision), decision):
         return Outcome(codes.OK, lane, "pr-merge-approved", f"{what}: another model family approved {sha[:12]}.",
                        decision=decision, seat="code")
-    attempts = sum(1 for record in consult.since_reset(state) if record.get("decision") == decision)
-    if attempts >= cfg["budget"]["per_decision"] or len(consult.window(state, cfg)) >= cfg["budget"]["per_window"]:
+    if len(consult.attempts(state, decision)) >= cfg["budget"]["per_decision"] or len(consult.window(state, cfg)) >= cfg["budget"]["per_window"]:
         return Outcome(codes.BUDGET_EXHAUSTED, lane, "budget-exhausted",
                        f"{what}: no approving review of {sha[:12]} is on record and the consult budget is used up. "
                        "Failed or rejecting reviews never unlock a merge. Fix the branch, since a new commit is a new "
@@ -288,12 +291,122 @@ def _pr_merge_outcome(state, cfg, sha, lane, what):
                    "--brief-file <file> and retry. Only `VERDICT: APPROVE` unlocks it.", decision=decision, seat="code")
 
 
+def _merges_unseen(segment):
+    """True for a gh command that merges, or a GraphQL call whose text the shell fills in."""
+    if PR_MERGE.search(segment):
+        return True
+    # In single quotes a `$` is a GraphQL variable. Anywhere else the shell replaces it.
+    # A command in backticks was split off before, which leaves a value that is empty.
+    seen = re.sub(r"'[^']*'", "''", segment)
+    if re.search(r"\bgraphql\b", segment) and re.search(r"[$`]|=[\x22']?\s*$", seen):
+        return True
+    # An address that is one variable and nothing else can be a merge. A field or header may be one.
+    return bool(re.search(r"\bapi\b.*(?<!-[fFHqt])\s\x22?\$\{?\w*\}?\x22?(?:\s|$)", seen, re.S))
+
+
+def _commands(command):
+    """The segments of a line, and those of a line that it hands to another shell (`bash -c '...'`)."""
+    for segment in lanes.split_segments(lanes.strip_heredocs(command)):
+        yield segment
+        word, args = lanes._command_and_args(segment)[:2]
+        if word in ("bash", "sh", "zsh", "dash", "pwsh", "powershell"):
+            for arg in args:
+                if " " in arg:
+                    yield from _commands(arg)
+
+
+def _program(segment):
+    """(`git`, `gh` or another command word, its arguments), whatever wrapper stands in front of git or gh."""
+    tokens = lanes._tokens(segment)
+    for index, token in enumerate(tokens):
+        if lanes._word(token) in ("git", "gh"):
+            return lanes._word(token), tokens[index + 1:]
+    return lanes._command_and_args(segment)[:2]
+
+
+def _pushes_submodules(segment):
+    """True for a `git push` told on the command line to push submodules too. Its hook is not told."""
+    args = [arg for part in _commands(segment) for arg in _program(part)[1]]
+    for index, arg in enumerate(args):
+        option, given, value = arg.partition("=")
+        # git accepts any shorter form that is still unique: --recu is, --rec could be --receive-pack.
+        if option.startswith("--recu") and (value if given else "".join(args[index + 1:index + 2])) not in ("no", "check"):
+            return True
+    return False
+
+
+def _acted_on(command, cwd):
+    """The folders that git and gh on this line work in, as far as its text shows them: a `cd`
+    before them, and git's own -C and --git-dir. A path that only the shell knows is not followed."""
+    def step(folder, path):
+        path = os.path.expanduser(path)
+        if os.name == "nt":
+            path = re.sub(r"^/([A-Za-z])(?=/|$)", r"\1:/", path)  # as Git Bash writes a drive
+        there = os.path.join(folder, path)
+        if os.path.isfile(there) and os.path.basename(there) == ".git":
+            there = os.path.dirname(there)  # a linked worktree names its git directory in this file
+        return there if os.path.isdir(there) else folder
+
+    here, folders = str(cwd), []
+    for segment in _commands(command):
+        word, args = lanes._command_and_args(segment)[:2]
+        if word not in lanes.CHDIR_WORDS:
+            word, args = _program(segment)
+        if word in lanes.CHDIR_WORDS:
+            here = step(here, next((arg for arg in args if not arg.startswith("-")), ""))
+        elif word == "gh":
+            folders.append(here)
+        elif word == "git":
+            folder, git_dir, index = here, "", 0
+            while index < len(args) and args[index].startswith("-"):
+                option, given, value = args[index].partition("=")
+                if not given and option in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+                    index += 1
+                    value = "".join(args[index:index + 1])
+                if option == "-C":
+                    folder = step(folder, value)
+                elif option == "--git-dir":
+                    git_dir = value
+                index += 1
+            folders.append(step(folder, git_dir) if git_dir else folder)
+    return list(dict.fromkeys(folders)) or [str(cwd)]
+
+
+def _advisor_only_refusal(live, command, cwd, cfg, env):
+    """(status, message) for what advisor-only mode still refuses, or None. No signature lifts it."""
+    if any(m.category == "self-protection" or m.rule_id == "env-file-write" for m in live):
+        return "protected", "It touches a protected file or agentsitter itself, and this mode has no approval queue."
+    if any(m.rule_id == "git-plumbing-publish" for m in live):
+        return "unscanned-push", "It publishes without the secret scan. Use a plain `git push`."
+    pushes = [m for m in live if m.rule_id == "git-push"]
+    if any(_pushes_submodules(m.segment) for m in pushes):
+        return "unscanned-push", "It also pushes submodules, which the secret scan does not see. Push each on its own."
+    merging = any(m.rule_id == "gh-publish" and _merges_unseen(m.segment) for m in live)
+    if not (pushes or merging):
+        return None
+    owned = [folder for folder in _acted_on(command, cwd) if gitpolicy.owner_mode(cfg, folder, env)]
+    if not owned:
+        return None
+    roots = [lanes.project_root(folder) for folder in owned]
+    if pushes and not all(hooks.installed(root, "pre-push") or hooks.stale(root, "pre-push") for root in roots):
+        return "unscanned-push", ("The pre-push hook that scans for secrets is not installed in that repository. The owner "
+                                  "can run `agentsitter install-hooks` there.")
+    if merging:
+        # The pinned form is judged elsewhere. Any other would merge a commit that nobody reviewed.
+        return "pr-merge-form", ("With the pull request's head commit checked out and pushed, run "
+                                 "`agentsitter consult --decision pr-merge:<sha> --seat code --brief-file <file>`, then "
+                                 "`gh pr merge <number> --merge --match-head-commit <sha>` alone on its line. If this is a "
+                                 "GraphQL query and no merge, put its text on the command line in single quotes.")
+    return None
+
+
 def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
     result = lanes.classify(command, cwd, cfg, env=env)
     chdir = _changes_directory(command)
     live, deferred_to_git, merging, pr_head = [], False, False, None
     for match in result.matches:
-        if match.lane == 3 and match.git_hook and _git_hook_covers(match, command, cwd, chdir, cfg["git"]["autonomous_feature_branch"]):
+        if cfg["mode"] == "governed" and match.lane == 3 and match.git_hook and _git_hook_covers(
+                match, command, cwd, chdir, cfg["git"]["autonomous_feature_branch"]):
             deferred_to_git = True
             continue
         if _merge_left_to_hooks(match, command, cwd, chdir, cfg, env):
@@ -311,6 +424,18 @@ def check_command(command, cwd, cfg, env, state, mode="run", consume=False):
         outcome = Outcome(codes.APPROVE_REFUSED, result.lane, "terminal-only",
                           f"{shown} can only be run by the approver in their own terminal; "
                           "refusing without opening an approval request.")
+    elif cfg["mode"] == "advisor-only" and pr_head:
+        outcome = _pr_merge_outcome(state, cfg, pr_head, result.lane, shown)
+    elif cfg["mode"] == "advisor-only":
+        refusal = _advisor_only_refusal(live, command, cwd, cfg, env)
+        if refusal:
+            status, message = refusal
+            outcome = Outcome(codes.APPROVE_REFUSED, result.lane, status, f"{shown} is refused. {message}")
+        else:
+            seat = result.seat if any(m.lane == 2 for m in live) else ""
+            outcome = Outcome(codes.OK, result.lane, "advisor-only",
+                              f"Advisor-only mode. Lane {result.lane} is informational.",
+                              decision=gate.action_digest(action) if seat else "", seat=seat)
     elif mode == "hook" and any(m.lane == 3 for m in live) and RUN_PREFIX.match(command):
         # Approving here and again inside `agentsitter run` would spend the approval
         # twice, so the hook sends the agent to the unwrapped command instead.
@@ -475,4 +600,7 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     if not reasons:
         return Outcome(codes.OK, 1, "routine", f"Change set is routine ({len(files)} files, {lines} lines).")
     what = "This change set (" + "; ".join(reasons) + ")"
+    if cfg["mode"] == "advisor-only":
+        return Outcome(codes.OK, 2, "advisor-only", f"{what} merits a code consult.",
+                       decision="changeset:" + digest.hexdigest(), seat="code")
     return consult_outcome(state, cfg, "changeset:" + digest.hexdigest(), "code", 2, what)

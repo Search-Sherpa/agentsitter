@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import time
+from collections import Counter
 
 GIT_TIMEOUT = 60        # seconds for any one git command
 SCAN_SECONDS = 240      # seconds for everything one hook run does
@@ -131,7 +132,7 @@ def _listed_commits(git, stdin):
     return listed
 
 
-def changed_files(git, commit):
+def changed_files(git, commit, *, with_parent=False):
     """(path, blob id) for every file the commit adds or changes.
 
     A merge is judged by its combined diff: only what differs from every parent.
@@ -162,7 +163,13 @@ def changed_files(git, commit):
             continue  # a deletion, or a submodule pointer that names no blob here
         if not HEX_ID.match(blob):
             raise ScanError("git diff-tree printed an object id that cannot be read")
-        found.append((path, blob))
+        # Only compare regular files at the same path with one known parent.
+        previous = None
+        if with_parent and parents == 1 and fields[0] == mode and mode in (b"100644", b"100755"):
+            previous = fields[2].decode("ascii", "replace")
+            if not HEX_ID.match(previous) or is_zero(previous):
+                raise ScanError("git diff-tree printed an invalid parent blob id")
+        found.append((path, blob, previous) if with_parent else (path, blob))
     return found
 
 
@@ -213,6 +220,7 @@ PLACEHOLDER_STARTS = ("your", "example", "changeme", "change_me", "change-me", "
                       "replace", "sample", "redacted", "insert", "todo", "fixme")
 MIN_ENTROPY = 3.5
 IDENTIFIER = re.compile(r"^[a-z]+(?:[_.-][a-z0-9]+){2,}$")
+VARIABLE_NAME = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){2,}$")
 
 
 def entropy(text):
@@ -236,7 +244,15 @@ def high_entropy_value(raw):
         return False
     if IDENTIFIER.match(text):
         return False  # snake_case or kebab-case words, not a generated token
+    if VARIABLE_NAME.match(text):
+        parts = text.split("_")
+        if 2 * sum(any(c.isdigit() for c in part) for part in parts) < len(parts):
+            return False  # words: the name of an environment variable that holds the secret
     return entropy(text) >= MIN_ENTROPY
+
+
+SIZE_LABEL = "file over "
+ENTROPY_LABEL = "high-entropy value assigned to a secret-like name"
 
 
 def content_findings(data):
@@ -249,7 +265,7 @@ def content_findings(data):
         for word in KEYWORD.finditer(data):
             found = AFTER_KEYWORD.match(data, word.end())
             if found and high_entropy_value(found.group(1)):
-                labels.append("high-entropy value assigned to a secret-like name")
+                labels.append(ENTROPY_LABEL)
                 break
     return labels
 
@@ -299,12 +315,34 @@ def read_blobs(git, blobs, sizes):
         batch, total = [], 0
 
 
+def _inherited_assignments(git, data, previous):
+    """Only discount unchanged, single-line heuristic matches in the same file.
+
+    A parent is either already held by the destination or scanned in this push.
+    Count copies so adding another occurrence still counts as a new finding.
+    """
+    if not previous or b"\0" in data:
+        return False
+    sizes = blob_sizes(git, [previous])
+    [(_, old)] = read_blobs(git, [previous], sizes)
+    if b"\0" in old:
+        return False
+    # Keep ambiguous multi-line assignments under the full-blob rule.
+    for word in KEYWORD.finditer(data):
+        match = AFTER_KEYWORD.match(data, word.end())
+        if match and b"\n" in match[0]:
+            return False
+    lines = Counter(line for line in data.split(b"\n") if KEYWORD.search(line))
+    lines.subtract(line for line in old.split(b"\n") if line in lines)
+    return not any(count > 0 and content_findings(line) for line, count in lines.items())
+
+
 def scan_push(git, local_sha, remote_sha, max_file_bytes, url):
     """Findings for the commits one ref update would publish. Empty means clean.
 
     Raises ScanError when the range cannot be read completely.
     """
-    return _scan_commits(git, pushed_commits(git, local_sha, remote_sha, url), max_file_bytes)
+    return _scan_commits(git, pushed_commits(git, local_sha, remote_sha, url), max_file_bytes, push=True)
 
 
 def scan_commit_range(git, base_sha, head_sha, max_file_bytes):
@@ -325,31 +363,34 @@ def scan_commit_range(git, base_sha, head_sha, max_file_bytes):
     return _scan_commits(git, commits, max_file_bytes)
 
 
-def _scan_commits(git, commits, max_file_bytes):
-    findings, files = [], []
+def _scan_commits(git, commits, max_file_bytes, *, push=False):
+    findings, origins = [], {}
     for commit in commits:
-        for path, blob in changed_files(git, commit):
-            files.append((path, blob, commit))
-    for path, blob, commit in files:
-        label = sensitive_name(path)
-        if label:
-            findings.append(f"{label}: {path} (commit {commit[:12]})")
-    first = {}
-    for path, blob, commit in files:
-        first.setdefault(blob, (path, commit))
-    blobs = sorted(first)
+        for path, blob, previous in changed_files(git, commit, with_parent=True):
+            origins.setdefault(blob, []).append((path, commit, previous))
+            label = sensitive_name(path)
+            if label:
+                findings.append(f"{label}: {path} (commit {commit[:12]})")
+    blobs = sorted(origins)
     sizes = blob_sizes(git, blobs)
-    small = []
+    read = []
     for blob in blobs:
-        path, commit = first[blob]
+        path, commit, _ = origins[blob][0]
         if sizes[blob] > max_file_bytes:
-            findings.append(f"file over {max_file_bytes} bytes ({sizes[blob]}): {path} (commit {commit[:12]})")
-        else:
-            small.append(blob)
-    for blob, data in read_blobs(git, small, sizes):
+            findings.append(f"{SIZE_LABEL}{max_file_bytes} bytes ({sizes[blob]}): {path} (commit {commit[:12]})")
+        # A push may go on with a file that is only too large, so its content is checked as well.
+        if push or sizes[blob] <= max_file_bytes:
+            read.append(blob)
+    for blob, data in read_blobs(git, read, sizes):
         git.check_time()  # content scanning is not a git call, so it checks the clock itself
-        path, commit = first[blob]
+        path, commit, _ = origins[blob][0]
         for label in content_findings(data):
+            if push and label == ENTROPY_LABEL:
+                for path, commit, previous in origins[blob]:
+                    if not _inherited_assignments(git, data, previous):
+                        break
+                else:
+                    continue
             findings.append(f"{label}: {path} (commit {commit[:12]})")
     git.check_time()  # the last blob may have taken the scan past its deadline
     return findings

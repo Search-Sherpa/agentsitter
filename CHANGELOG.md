@@ -8,6 +8,21 @@ any release may change behaviour.
 
 Development version, not a release. It holds what is on `main` since 0.2.1.
 
+One advisor order, and a mode without signatures.
+
+- New `advisor_order` (default `grok`, `gemini`, `claude`, `codex`) replaces the built-in seat
+  table. `agentsitter consult` asks the next advisor when one fails, gives no verdict or
+  cannot be given the brief because it is too long for its CLI, and stops at the first verdict, also one that rejects. **Changed for everyone:** a seat without
+  an advisor of its own in the config now goes to the first in the order. One pass down the
+  order is one attempt for `budget.per_decision`; each call counts for `budget.per_window`.
+- New `mode` (default `governed`). `advisor-only` asks for no signatures. It still refuses a
+  push that may hold a secret or cannot be scanned, an unreviewed `gh pr merge` in an owner
+  mode repository, and edits to protected files.
+- The push scan no longer reports a generated-looking value on a line that the same file
+  already held in the parent commit, nor the name of an environment variable (capital words
+  joined by underscores, with digits in fewer than half of them).
+- Codex and Antigravity sessions are recognized by their environment.
+
 Tests on several processors.
 
 - New `python -m tests.parallel` runs the same tests as `python -m unittest discover -s tests -t .`,

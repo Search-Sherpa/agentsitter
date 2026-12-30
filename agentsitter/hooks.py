@@ -216,9 +216,44 @@ def _refuse_push(st, reason, advice):
     return codes.PUSH_REFUSED
 
 
+def _advise(name, argv, stdin_text, cfg, env):
+    """Advisor-only mode. A secret, or a push that could not be checked for one, is refused.
+    Everything else goes through, with a warning where a branch rule would have stopped it."""
+    st = state_mod.for_project(lanes.project_root(os.getcwd()), env)
+    findings = None
+    if name == "pre-push":
+        try:
+            # Before the updates are read: a push with none of its own can still push submodules.
+            unseen = gitpolicy.out_of_sight(gitscan.Git())
+            if unseen:
+                raise gitscan.ScanError(unseen)
+            if not (stdin_text or "").strip():
+                return codes.OK
+            findings = gitpolicy.scan(argv, stdin_text, cfg)
+        except gitscan.ScanError as exc:
+            return _refuse_push(st, f"the secret scan could not run: {exc}", " Fix that, then push again.")
+        secrets = [finding for finding in findings if finding.secret]
+        if secrets:
+            return _refuse_push(st, "the pushed commits may hold a secret: " + gitpolicy.shown(secrets),
+                                " Take it out of the branch history (a later commit that deletes it is not enough), "
+                                "then push again. If it is a made-up value, build it from parts or give it a name "
+                                "that does not call it a secret.")
+    reason = "no branch check for this hook"
+    if name in AUTONOMOUS_HOOKS:
+        # The warnings do not depend on the setting that waives signatures in governed mode.
+        checking = {**cfg, "git": {**cfg["git"], "autonomous_feature_branch": True}}
+        allowed, reason = gitpolicy.decide(name, argv, stdin_text, checking, findings)
+        if not allowed:
+            print(f"agentsitter: advisor-only warning: {reason}", file=sys.stderr)
+    st.append("audit", {"git_hook": name, "lane": 3, "status": "advisor-only", "code": codes.OK, "reason": reason[:500]})
+    return codes.OK
+
+
 def git_hook(name, argv, stdin_text, cfg, env):
     from . import enforce
 
+    if cfg["mode"] == "advisor-only":
+        return _advise(name, argv, stdin_text, cfg, env)
     toplevel, action = git_action(name, list(argv), stdin_text)
     if action is None:
         return codes.OK
@@ -343,7 +378,8 @@ def agent_hook_payload(payload, cfg, env):
     st = state_mod.for_project(lanes.project_root(cwd), env)
 
     if event == "PreToolUse":
-        auto.observe_session(payload, cfg, st)
+        if cfg["mode"] == "governed":
+            auto.observe_session(payload, cfg, st)
         tool = payload.get("tool_name")
         tool_input = payload.get("tool_input") or {}
         if (tool in SHELL_TOOLS or tool in EDIT_TOOLS) and not isinstance(tool_input, dict):
@@ -380,6 +416,9 @@ def agent_hook_payload(payload, cfg, env):
                        if protected(path, cfg, env) or protected(os.path.realpath(raw), cfg, env)]
             if not guarded:
                 return 0
+            if cfg["mode"] == "advisor-only":
+                print("agentsitter: protected edit refused. Advisor-only mode has no approval queue.", file=sys.stderr)
+                return 2
             path = guarded[0]
             action = {"kind": "edit", "tool": tool, "path": path, "input_sha256": gate.detail_digest(tool_input)}
             if tool == PATCH_TOOL:
@@ -392,14 +431,14 @@ def agent_hook_payload(payload, cfg, env):
                 auto.record_opened_request(st, cfg, outcome.request_id, session_id=payload.get("session_id"))
             print(f"agentsitter: {outcome.message}", file=sys.stderr)
             return 2
-        if tool in set(cfg["auto"]["question_tools"]):
+        if cfg["mode"] == "governed" and tool in set(cfg["auto"]["question_tools"]):
             code, message = auto.on_question(payload, cfg, st)
             if code != 0 and message:
                 print(f"agentsitter: {message}", file=sys.stderr)
             return code
         return 0
 
-    if event == "Stop":
+    if event == "Stop" and cfg["mode"] == "governed":
         result = auto.on_stop(payload, cfg, env, st)
         if result is not None:
             code, message = result
