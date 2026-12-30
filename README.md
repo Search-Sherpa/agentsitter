@@ -62,8 +62,8 @@ advice, and the stop hook lets the session end. Budgets still apply, and only a 
 terminal can reset them. Supervised runs need governed mode.
 
 Which repository a command acts on is read from its text: the current directory, a `cd`
-before it, and git's `-C` or `--git-dir`. A path in a variable, or `gh --repo` from
-elsewhere, is not followed.
+before it, and git's `-C` or `--git-dir`, also behind a wrapper such as `env` and inside
+`bash -c`. A path in a variable, or `gh --repo` from elsewhere, is not followed.
 
 The rest of this document describes governed mode unless it says otherwise.
 

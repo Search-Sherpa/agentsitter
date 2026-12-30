@@ -137,7 +137,9 @@ class AdvisorOnlyTest(unittest.TestCase):
         self.assertIn("main is a protected branch", result.stderr)
 
     def test_a_publish_that_would_skip_the_scan_is_refused(self):
-        for command in ("git send-pack origin topic", "git http-push url topic", "git push --no-verify origin topic"):
+        for command in ("git send-pack origin topic", "git http-push url topic", "git push --no-verify origin topic",
+                        "git -c core.hooksPath=x push origin topic", "git -c CORE.HOOKSPATH=x push origin topic",
+                        "git --config-env=core.hooksPath=X push origin topic"):
             self.cli("check", "--", command, code=codes.APPROVE_REFUSED)
         self.cli("check", "--", "git push origin topic")  # a repository nobody listed may have no hook
         settings = json.loads(self.path.read_text(encoding="utf-8"))
@@ -167,8 +169,10 @@ class AdvisorOnlyTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("could not run: push.recurseSubmodules", result.stderr)
                 helpers.git(self.repo, "config", "--unset", key)
-        for option in ("--recurse-submodules=on-demand", "--recurse-submodules=only", "--recurse-submodules on-demand"):
-            self.cli("check", "--", f"git push {option} origin topic", code=codes.APPROVE_REFUSED)
+        for option in ("--recurse-submodules=on-demand", "--recurse-submodules=only", "--recurse-submodules on-demand",
+                       "--recurse=on-demand", "--recu=on-demand"):
+            for start in ("git", "rtk proxy git", "env -u TOKEN git"):
+                self.cli("check", "--", f"{start} push {option} origin topic", code=codes.APPROVE_REFUSED)
         for option in ("--recurse-submodules=check", "--recurse-submodules=no", "--no-recurse-submodules"):
             self.cli("check", "--", f"git push {option} origin topic")
         shallow = self.repo / ".git" / "shallow"
@@ -186,13 +190,20 @@ class AdvisorOnlyTest(unittest.TestCase):
         outside = self.home / "outside"
         outside.mkdir()
         cfg, there = config.load(self.env), self.repo.as_posix()
+        linked = (self.home / "linked").as_posix()
+        helpers.git(self.repo, "worktree", "add", "-q", "-b", "side", linked)
 
         def code(command):
             return enforce.check_command(command, str(outside), cfg, self.env, self.st).code
 
         pushes = (f"git -C {there} push origin topic", f"cd {there} && git push origin topic", "cd ../repo && git push",
-                  f"git --git-dir={there}/.git push origin topic", f"git --git-dir {there}/.git push origin topic")
-        merges = (f"cd {there} && gh pr merge 1 --merge", "cd ../repo; gh api -X PUT repos/o/r/pulls/1/merge")
+                  f"git --git-dir={there}/.git push origin topic", f"git --git-dir {there}/.git push origin topic",
+                  f"git --git-dir={linked}/.git push origin side", f"env -u GITHUB_TOKEN git -C {linked} push origin side",
+                  f"rtk proxy git -C {there} push origin topic", f"bash -c 'cd {there} && git push origin topic'")
+        merges = (f"cd {there} && gh pr merge 1 --merge", "cd ../repo; gh api -X PUT repos/o/r/pulls/1/merge",
+                  f"cd {there} && env -u GITHUB_TOKEN gh pr merge 1 --merge", f"cd {there} && rtk proxy gh pr merge 1 --merge",
+                  f"unset GITHUB_TOKEN; cd {linked}; GH_TOKEN= gh pr merge 1 --merge",
+                  f"bash -lc 'cd {there} && gh pr merge 1 --merge'")
         for command in pushes + merges:
             with self.subTest(command=command):
                 self.assertEqual(code(command), codes.APPROVE_REFUSED)

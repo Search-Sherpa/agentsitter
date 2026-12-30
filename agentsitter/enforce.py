@@ -304,12 +304,33 @@ def _merges_unseen(segment):
     return bool(re.search(r"\bapi\b.*(?<!-[fFHqt])\s\x22?\$\{?\w*\}?\x22?(?:\s|$)", seen, re.S))
 
 
+def _commands(command):
+    """The segments of a line, and those of a line that it hands to another shell (`bash -c '...'`)."""
+    for segment in lanes.split_segments(lanes.strip_heredocs(command)):
+        yield segment
+        word, args = lanes._command_and_args(segment)[:2]
+        if word in ("bash", "sh", "zsh", "dash", "pwsh", "powershell"):
+            for arg in args:
+                if " " in arg:
+                    yield from _commands(arg)
+
+
+def _program(segment):
+    """(`git`, `gh` or another command word, its arguments), whatever wrapper stands in front of git or gh."""
+    tokens = lanes._tokens(segment)
+    for index, token in enumerate(tokens):
+        if lanes._word(token) in ("git", "gh"):
+            return lanes._word(token), tokens[index + 1:]
+    return lanes._command_and_args(segment)[:2]
+
+
 def _pushes_submodules(segment):
     """True for a `git push` told on the command line to push submodules too. Its hook is not told."""
-    _, args, _ = lanes._command_and_args(segment)
+    args = [arg for part in _commands(segment) for arg in _program(part)[1]]
     for index, arg in enumerate(args):
         option, given, value = arg.partition("=")
-        if option.startswith("--recurse-s") and (value if given else "".join(args[index + 1:index + 2])) not in ("no", "check"):
+        # git accepts any shorter form that is still unique: --recu is, --rec could be --receive-pack.
+        if option.startswith("--recu") and (value if given else "".join(args[index + 1:index + 2])) not in ("no", "check"):
             return True
     return False
 
@@ -322,11 +343,15 @@ def _acted_on(command, cwd):
         if os.name == "nt":
             path = re.sub(r"^/([A-Za-z])(?=/|$)", r"\1:/", path)  # as Git Bash writes a drive
         there = os.path.join(folder, path)
+        if os.path.isfile(there) and os.path.basename(there) == ".git":
+            there = os.path.dirname(there)  # a linked worktree names its git directory in this file
         return there if os.path.isdir(there) else folder
 
     here, folders = str(cwd), []
-    for segment in lanes.split_segments(lanes.strip_heredocs(command)):
-        word, args, _ = lanes._command_and_args(segment)
+    for segment in _commands(command):
+        word, args = lanes._command_and_args(segment)[:2]
+        if word not in lanes.CHDIR_WORDS:
+            word, args = _program(segment)
         if word in lanes.CHDIR_WORDS:
             here = step(here, next((arg for arg in args if not arg.startswith("-")), ""))
         elif word == "gh":
