@@ -22,6 +22,8 @@ One advisor order, and a mode without signatures.
   already held in the parent commit, nor the name of an environment variable (capital words
   joined by underscores, with digits in fewer than half of them).
 - Codex and Antigravity sessions are recognized by their environment.
+- The Grok wrapper lets the CLI renew a login that has run out or soon will, instead of asking
+  for a new sign-in every few hours.
 
 Tests on several processors.
 
