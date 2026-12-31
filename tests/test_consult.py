@@ -71,12 +71,12 @@ class WrapperTest(Base):
         fake.mkdir(exist_ok=True)
         log = self.tmp / "renewals"
         renew = f"printf '{{\"expires_at\": \"{renewed_to}\"}}' > \"$GROK_AUTH_PATH\"" if renewed_to else "exit 1"
-        (fake / "grok").write_text(
+        (fake / "grok").write_bytes((
             "#!/usr/bin/env bash\n"
             'case " $* " in\n'
             f"  *\" models \"*) echo \"$* | $(ls -A | wc -l | tr -d ' ') files\" >> '{log.as_posix()}'; {renew} ;;\n"
             '  *) echo "VERDICT: Option A" ;;\n'
-            "esac\n", encoding="utf-8", newline="\n")
+            "esac\n").encode("utf-8"))
         (fake / "grok").chmod(0o755)
         env["PATH"] = str(fake) + os.pathsep + env["PATH"]
         done = self.run_wrapper("grok", env)
