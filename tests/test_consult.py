@@ -62,6 +62,49 @@ class WrapperTest(Base):
                 self.assertIn("VERDICT: Option A", done.stdout)
         self.assertEqual(sorted(self.stub_calls()), sorted(STUB_NAME.values()))
 
+    def grok_with_login(self, expiry, renewed_to=None):
+        """Run the grok wrapper on a login, with a CLI whose `models` command renews it to `renewed_to`."""
+        login = self.tmp / "grok-auth.json"
+        env = self.env()
+        login.write_text(json.dumps({"expires_at": expiry} if expiry else {}), encoding="utf-8")
+        fake = self.tmp / "bin"
+        fake.mkdir(exist_ok=True)
+        log = self.tmp / "renewals"
+        renew = f"printf '{{\"expires_at\": \"{renewed_to}\"}}' > \"$GROK_AUTH_PATH\"" if renewed_to else "exit 1"
+        (fake / "grok").write_bytes((
+            "#!/usr/bin/env bash\n"
+            'case " $* " in\n'
+            f"  *\" models \"*) echo \"$* | $(ls -A | wc -l | tr -d ' ') files\" >> '{log.as_posix()}'; {renew} ;;\n"
+            '  *) echo "VERDICT: Option A" ;;\n'
+            "esac\n").encode("utf-8"))
+        (fake / "grok").chmod(0o755)
+        env["PATH"] = str(fake) + os.pathsep + env["PATH"]
+        done = self.run_wrapper("grok", env)
+        return done, log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+
+    def test_grok_renews_a_login_that_ran_out_or_soon_will(self):
+        soon = time.strftime("%Y-%m-%dT%H:%M:%S.5Z", time.gmtime(time.time() + 300))
+        for expiry in ("2020-01-01T00:00:00Z", soon):
+            with self.subTest(expiry=expiry):
+                (self.tmp / "renewals").unlink(missing_ok=True)
+                done, renewals = self.grok_with_login(expiry, renewed_to="2099-01-01T00:00:00Z")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("VERDICT: Option A", done.stdout)
+                # Once, without the prompt, in an empty directory.
+                self.assertEqual(renewals, ["--no-auto-update models | 0 files"])
+
+    def test_grok_leaves_a_live_login_alone(self):
+        done, renewals = self.grok_with_login("2099-01-01T00:00:00Z")
+        self.assertEqual((done.returncode, renewals), (0, []), done.stderr)
+
+    def test_grok_runs_no_review_when_the_login_cannot_be_renewed(self):
+        done, renewals = self.grok_with_login("2020-01-01T00:00:00Z")
+        self.assertEqual((done.returncode, done.stdout, len(renewals)), (5, "", 1), done.stderr)
+        self.assertIn("has expired and could not be renewed", done.stderr)
+        (self.tmp / "renewals").unlink()
+        done, renewals = self.grok_with_login(None)  # signed out: there is nothing to renew
+        self.assertEqual((done.returncode, done.stdout, renewals), (5, "", []), done.stderr)
+
     def test_each_wrapper_refuses_its_own_family(self):
         for family in WRAPPERS:
             with self.subTest(advisor=family):

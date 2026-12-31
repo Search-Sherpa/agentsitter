@@ -789,7 +789,7 @@ consult` reports any wrapper failure as 11 and shows the wrapper's stderr.
 | 2 | Usage error or an invalid tunable; the wrapper refused to run |
 | 3 | The CLI exited 0 but printed no answer; treated as no review |
 | 4 | Recursive advisor call blocked (`ADVISOR_DEPTH` is 1 or more) |
-| 5 | Grok wrapper only: no Grok login, or it expires before the timeout ends |
+| 5 | Grok wrapper only: no Grok login, or it expires before the timeout ends and could not be renewed |
 | 6 | The builder family is unknown (`AGENTSITTER_HOST_FAMILY` unset or not recognised) |
 | 7 | The builder is the advisor's own family; a same-family consult is blocked |
 | 124 | Timed out; no review was produced |
@@ -872,7 +872,7 @@ Per CLI:
 - Claude: `--permission-mode plan`, `--restricted`, `--no-session-persistence`, `--strict-mcp-config`.
 - Gemini: `--sandbox --mode plan`, and an explicit `gemini-*` model is required, because the host CLI can serve other model families.
 - Codex: `--sandbox read-only`, an ephemeral run, the user config ignored (which keeps configured MCP servers and plugins out), web search off, and connectors, plugins, browser, computer-use and image tools disabled by name.
-- Grok: only the `read_file`, `grep` and `list_dir` tools, `--sandbox strict`, no subagents, no web search, MCP tools denied, and a check that the login will not expire mid-call.
+- Grok: only the `read_file`, `grep` and `list_dir` tools, `--sandbox strict`, no subagents, no web search, MCP tools denied, and a check that the login will not expire mid-call. A login that would is first renewed by the CLI itself: `grok models` runs once outside the sandbox, without the prompt, in an empty directory.
 
 ## What this does and does not enforce
 
