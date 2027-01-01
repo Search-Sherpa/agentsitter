@@ -5,9 +5,11 @@ decision. Lane 3 runs only on a valid signed approval for this exact action;
 otherwise a request is opened for the approver.
 """
 
+import functools
 import hashlib
 import itertools
 import json
+import operator
 import os
 import re
 import shlex
@@ -573,73 +575,74 @@ def _waived(records):
 
 
 def _unreviewed_commits(root, cfg, env, records, deadline):
-    """The unsigned commits of this history that nobody has reviewed or accepted, newest first:
-    {commit: (parents, which of these commits are in its past)}."""
+    """(commits, history): the unsigned commits that nobody has reviewed or accepted, newest first, and
+    the history from the oldest of them on, oldest first: [(commit, parents)]."""
     waived = set() if env.get("AGENTSITTER_SUPERVISE_RUN") else _waived(records)  # a run reviews its own
     if not waived:
-        return {}
+        return [], []
     history = _history(root, cfg, deadline)
     here = {commit for commit, _, _ in history}
     # A review saw the files as they were at one commit. It says nothing about a history without that commit.
     done = {commit for r in _read_records(records, "reviewed-commits") if r.get("head") in here
             for commit in r.get("commits", [])}
-    found, past = {}, {}  # a past is a number with one bit for each of these commits
-    for commit, parents, tree in reversed(history):
-        past[commit] = 0
-        for parent in parents.split():
-            past[commit] |= past.get(parent, 0)
-        if (parents.partition(" ")[0], tree) in waived and commit not in done:
-            before = past[commit]
-            past[commit] |= 1 << len(found)
-            found[commit] = parents.split(), {other for at, other in enumerate(found) if before >> at & 1}
-    return dict(reversed(list(found.items())))
+    found = [commit for commit, parents, tree in history
+             if (parents.partition(" ")[0], tree) in waived and commit not in done]
+    after = itertools.dropwhile(lambda entry: entry[0] != found[-1], reversed(history)) if found else ()
+    return found, [(commit, parents.split()) for commit, parents, _ in after]
 
 
-def _changes_in(root, *trees, deadline):
-    """{path: what it was and is} between two trees, in the raw form of git."""
-    raw = _names(_git_output(root, "diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", *trees,
+def _changes(root, pairs, deadline):
+    """For each (commit, parent), or (commit, "") without one: {path: what it was and is}, as git writes it."""
+    stdin = "".join(f"{commit} {parent}".strip() + "\n" for commit, parent in pairs).encode("ascii")
+    raw = iter(_names(_git_output(root, "diff-tree", "--stdin", "--root", "--always", "-r", "--raw", "--no-abbrev",
+                                  "--no-renames", "-z", deadline=deadline, stdin=stdin)))
+    found = []
+    for entry in raw:
+        if entry.startswith(":"):
+            found[-1][next(raw)] = entry
+        else:
+            found.append({})  # git names each commit before its changes, also when there are none
+    if len(found) != len(pairs):
+        raise CheckpointError("cannot read the change set: git diff-tree did not answer for every commit")
+    return found
+
+
+def _tree_changes(root, old, new, deadline):
+    raw = _names(_git_output(root, "diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", old, new,
                              deadline=deadline))
     return dict(zip(raw[1::2], raw[::2]))
 
 
-def _merge_steps(root, commit, parents, deadline):
-    """[(what it was and is, path)] for what this merge changed beside the merge that git makes by itself.
+def _merge_steps(root, commit, parents, by_parent, seen, deadline):
+    """[(what it was and is, path, what it follows)] for what this merge changed beside the merge that git
+    makes by itself. `by_parent` is how it differs from each parent, `seen` what each of those follows.
 
     Where git has no answer of its own, the result is compared with every parent. That is so for a conflict
-    that left one side in place, and for the whole merge when git cannot redo it (before 2.38, or with more
-    than two parents). It may ask for a review too many."""
-    steps, open_paths = [], None
+    between more than the lines of a file, or one that left one side in place, and for the whole merge when
+    git cannot redo it (before 2.38, or with more than two parents). It may ask for a review too many."""
+    steps, unsettled = [], None
     if len(parents) == 2:
         done = _git(root, "merge-tree", "--write-tree", "--allow-unrelated-histories", "--no-messages", "-z", *parents,
                     deadline=deadline)
         tree, *conflicts = _names(done.stdout) or [""]
         if done.returncode in (0, 1) and CHECKPOINT_BASE_RE.fullmatch(tree):  # 1: there are conflicts
-            changed = _changes_in(root, tree, commit, deadline=deadline)  # the marks of a conflict are in `tree`
-            steps = [(info, path) for path, info in changed.items()]
-            open_paths = {entry.split("\t", 1)[1] for entry in conflicts} - set(changed)
-    if open_paths is None or open_paths:
-        for parent in parents:
-            steps += [(info, path) for path, info in _changes_in(root, parent, commit, deadline=deadline).items()
-                      if open_paths is None or path in open_paths]
-    return steps
-
-
-def _steps(root, commits, deadline):
-    """[(what it was and is, path, commit)] for every path that each of these commits changed, the oldest first."""
-    steps = []
-    for merge, group in itertools.groupby(reversed(list(commits)), key=lambda commit: len(commits[commit][0]) > 1):
-        if merge:
-            steps += [(*step, commit) for commit in group
-                      for step in _merge_steps(root, commit, commits[commit][0], deadline)]
-            continue
-        raw = _names(_git_output(root, "diff-tree", "--stdin", "--root", "-r", "--raw", "--no-abbrev", "--no-renames",
-                                 "-z", deadline=deadline, stdin="".join(c + "\n" for c in group).encode("ascii")))
-        entries, commit = iter(raw), ""
-        for entry in entries:
-            if entry.startswith(":"):
-                steps.append((entry, next(entries), commit))
-            else:
-                commit = entry.strip()  # git names the commit before its changes
+            changed = _tree_changes(root, tree, commit, deadline)  # the marks of a conflict are in `tree`
+            # Git moves a file that is in the way of a folder to `<name>~<commit>`.
+            moved = re.compile("~(?:" + "|".join(parents) + r")(?:_\d+)?$")
+            stages = {}
+            for info, path in (entry.split("\t", 1) for entry in conflicts):
+                stages.setdefault(path, set()).add(info.split()[2])
+            unsettled = {path for path in stages if path not in changed or not {"2", "3"} <= stages[path]}
+            unsettled.update(path for path in {*stages, *changed} if moved.search(path))
+            unsettled.update([moved.sub("", path) for path in unsettled])
+            settled = {path: info for path, info in changed.items() if path not in unsettled}
+            if settled:
+                brought = [_tree_changes(root, parent, tree, deadline) for parent in parents]
+                steps = [(info, path, functools.reduce(operator.or_, (bits for bits, new in zip(seen, brought)
+                                                                      if path not in new), 0))
+                         for path, info in settled.items()]
+    for changed, follows in zip(by_parent, seen):
+        steps += [(info, path, follows) for path, info in changed.items() if unsettled is None or path in unsettled]
     return steps
 
 
@@ -662,8 +665,42 @@ def _folders(path):
     return ["/".join(parts[:end]) for end in range(1, len(parts) + 1)]
 
 
-def _before(root, head, commits, deadline):
-    """(base, earlier) for the unsigned commits, newest first.
+def _spans(root, commits, history, deadline):
+    """(spans, earlier): what the unsigned commits did to each path, {path: (old mode, old id, new mode, new id)}.
+
+    Two changes of a path are one when the second starts from the first: it has that commit in its past, and
+    nobody else changed the path on the way. Otherwise the first goes to `earlier`, and both count. Equal
+    content proves nothing, because a person may have made it again."""
+    mine = {commit: 1 << at for at, commit in enumerate(reversed(commits))}
+    changes = iter(_changes(root, [(commit, parent) for commit, parents in history for parent in parents or [""]],
+                            deadline))
+    past, last, spans, earlier = {}, {}, {}, []  # a past is a number with one bit for each unsigned commit
+    for commit, parents in history:
+        seen = [past.get(parent, 0) for parent in parents or [""]]
+        by_parent = [next(changes) for _ in seen]
+        past[commit] = functools.reduce(operator.or_, seen) | mine.get(commit, 0)
+        if commit not in mine:
+            for changed, follows in zip(by_parent, seen):
+                for path in changed:
+                    if last.get(path, 0) & follows:
+                        del last[path]
+            continue
+        steps = (_merge_steps(root, commit, parents, by_parent, seen, deadline) if len(parents) > 1
+                 else [(info, path, seen[0]) for path, info in by_parent[0].items()])
+        for info, path, follows in steps:
+            old_mode, new_mode, old, new = info.lstrip(":").split()[:4]
+            span = spans.get(path)
+            if span and last.get(path, 0) & follows and span[2:] == (old_mode, old):
+                spans[path] = span[:2] + (new_mode, new)
+            else:
+                earlier += [(path, *span)] if span else []
+                spans[path] = old_mode, old, new_mode, new
+            last[path] = mine[commit]
+    return spans, earlier
+
+
+def _before(root, head, commits, history, deadline):
+    """(base, earlier) for the unsigned commits, newest first, and the history from the oldest of them on.
 
     The base is the tree of HEAD with every path that they touched put back to what it was before. What
     differs from it now is theirs or not committed: not a person's commits, and not what a merge brought in.
@@ -671,19 +708,7 @@ def _before(root, head, commits, deadline):
     unsigned commits did to it earlier is in `earlier`: [(path, old mode, old id, new mode, new id)]."""
     if not commits:
         return head or _empty_tree(root, deadline), []
-    spans, earlier, last = {}, [], {}
-    for info, path, commit in _steps(root, commits, deadline):
-        old_mode, new_mode, old, new = info.lstrip(":").split()[:4]
-        span = spans.get(path)
-        # Equal content does not make one change out of two that were made on branches side by side.
-        follows = last.get(path) == commit or last.get(path) in commits[commit][1]
-        last[path] = commit
-        if span and follows and span[2:] == (old_mode, old):
-            spans[path] = span[:2] + (new_mode, new)
-            continue
-        if span:
-            earlier.append((path, *span))
-        spans[path] = old_mode, old, new_mode, new
+    spans, earlier = _spans(root, commits, history, deadline)
     now, files = dict.fromkeys(spans, ("000000", "0" * len(head))), set()
     for entry in _names(_git_output(root, "ls-tree", "-r", "-z", "--full-tree", head, deadline=deadline)):
         info, path = entry.split("\t", 1)
@@ -811,10 +836,10 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     named = _git(root, "rev-parse", "--verify", "-q", "HEAD", deadline=deadline)
     head = named.stdout.decode("ascii", "replace").strip() if named.returncode == 0 else ""
     records = commit_records(root, env, deadline=deadline)
-    commits = _unreviewed_commits(root, cfg, env, records, deadline) if head and base is None else {}
+    commits, history = _unreviewed_commits(root, cfg, env, records, deadline) if head and base is None else ([], [])
     earlier = []
     if base in (None, "HEAD"):
-        base, earlier = _before(root, head, commits, deadline)
+        base, earlier = _before(root, head, commits, history, deadline)
     if not base:
         raise CheckpointError("cannot read the change set: git could not name a base to compare against")
 
@@ -878,7 +903,7 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     if not reasons:
         return Outcome(codes.OK, 1, "routine", f"Change set is routine ({len(files)} files, {lines} lines).",
                        changes=tuple(held.items()))
-    since = f", with {len(commits)} unsigned commit(s) from {list(commits)[-1][:12]} on," if commits else ""
+    since = f", with {len(commits)} unsigned commit(s) from {commits[-1][:12]} on," if commits else ""
     what = f"This change set{since} (" + "; ".join(reasons) + ")"
     if cfg["mode"] == "advisor-only" and not consult._receipt_path(state, "changeset:" + digest.hexdigest()).is_file():
         return Outcome(codes.OK, 2, "advisor-only", f"{what} merits a code consult.",
@@ -890,5 +915,5 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
         for where in ((), ("--cached",)))
     if commits and outcome.whole:
         # All of it is in these commits, and a verdict on it is on record. Failed consults do not count here.
-        records.append("reviewed-commits", {"head": head, "commits": list(commits)})
+        records.append("reviewed-commits", {"head": head, "commits": commits})
     return outcome

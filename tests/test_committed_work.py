@@ -536,6 +536,16 @@ class CommittedWorkIsReviewedTest(Fixture):
         consult._receipt_path(self.state, found.decision).write_text("{}", encoding="utf-8")
         self.assertEqual([self.checkpoint().status for _ in range(2)], ["consulted", "routine"])
 
+    def test_removing_what_a_person_put_back_does_not_cancel_out_with_adding_it(self):
+        self.feature()
+        self.big("same.py")
+        self.plain("rm", "-q", "same.py")
+        self.plain("commit", "-q", "--no-verify", "-m", "a person drops it")
+        self.human_commit("same.py", "x = 1\n" * 400)
+        self.plain("rm", "-q", "same.py")
+        self.assertEqual(self.git("commit", "-q", "-m", "drop it").returncode, 0)
+        self.assertEqual(self.checkpoint().status, "consult-required")
+
     def test_changes_on_two_branches_do_not_cancel_each_other_out(self):
         self.feature("one")
         self.big("same.py")
@@ -663,6 +673,44 @@ class MergeCommitsAreReviewedTest(OwnerFixture):
         self.human_commit("pyproject.toml", "mine\0\n")
         self.advance_main("pyproject.toml", "theirs\0\n")
         self.assertEqual(self.start_merge().returncode, 1, "expected a conflict")
+        self.conclude()
+        self.assertIn("sensitive paths: pyproject.toml", self.checkpoint().message)
+
+    def test_keeping_and_editing_a_file_that_main_deleted_counts_all_of_it(self):
+        self.advance_main("kept.py", "old\n")
+        self.feature()
+        self.human_commit("kept.py", self.BIG)
+        self.plain("checkout", "-q", "main")
+        self.plain("rm", "-q", "kept.py")
+        self.advance_main()
+        self.plain("checkout", "-q", "feat")
+        self.assertEqual(self.start_merge().returncode, 1, "expected a conflict")
+        (self.repo / "kept.py").write_text(self.BIG + "y = 2\n", encoding="utf-8")
+        self.conclude()
+        self.assertEqual(self.checkpoint().status, "consult-required")
+
+    def test_keeping_a_folder_in_place_of_a_file_from_main_names_that_file(self):
+        self.feature()
+        (self.repo / "pyproject.toml").mkdir()
+        self.human_commit("pyproject.toml/notes", "x\n")
+        self.plain("checkout", "-q", "main")
+        self.advance_main("pyproject.toml", "x\n")
+        self.plain("checkout", "-q", "feat")
+        self.assertEqual(self.start_merge().returncode, 1, "expected a conflict")
+        for left in self.repo.glob("pyproject.toml~*"):
+            left.unlink()
+        self.conclude()
+        self.assertTrue((self.repo / "pyproject.toml" / "notes").exists())
+        self.assertRegex(self.checkpoint().message, r"sensitive paths: pyproject\.toml(,|\))")
+
+    def test_dropping_what_main_added_counts_beside_equal_work_that_a_person_had_removed(self):
+        self.feature()
+        self.assertEqual(self.commit("pyproject.toml", "x\n").returncode, 0)
+        self.plain("rm", "-q", "pyproject.toml")
+        self.plain("commit", "-q", "--no-verify", "-m", "a person drops it")
+        self.advance_main("pyproject.toml", "x\n")
+        self.start_merge()
+        self.plain("rm", "-q", "-f", "pyproject.toml")
         self.conclude()
         self.assertIn("sensitive paths: pyproject.toml", self.checkpoint().message)
 
