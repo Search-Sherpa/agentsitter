@@ -64,7 +64,17 @@ def cmd_consult(args):
     except OSError as exc:
         return _fail(f"cannot read brief file: {exc}", codes.USAGE)
     st = _state(args.cwd)
-    result = consult.consult(st, cfg, os.environ, args.decision, args.seat, brief, cwd, advisor=args.advisor)
+
+    def passed_over(result):
+        if result.status == "failed" and result.stderr:
+            sys.stderr.write(result.stderr if result.stderr.endswith("\n") else result.stderr + "\n")
+        print(f"agentsitter: {result.advisor} gave no verdict ({result.status}); asking the next advisor.",
+              file=sys.stderr, flush=True)
+
+    if args.advisor:
+        result = consult.consult(st, cfg, os.environ, args.decision, args.seat, brief, cwd, advisor=args.advisor)
+    else:
+        result = consult.consult_in_order(st, cfg, os.environ, args.decision, args.seat, brief, cwd, tell=passed_over)
     if result.output:
         sys.stdout.write(result.output if result.output.endswith("\n") else result.output + "\n")
     if result.status == "failed" and result.stderr:
@@ -241,10 +251,14 @@ def cmd_budget(args):
     cfg = config.load(os.environ)
     st = _state()
     consults = len(st.records("consults"))
-    action = {"kind": "budget-reset", "project": st.root.name, "consults": consults}
-    outcome = enforce.approval_outcome(st, action, cfg, os.environ, True, 3, "Resetting the consult budget")
-    if outcome.code != codes.OK:
-        return _fail(outcome.message, outcome.code)
+    if cfg["mode"] == "advisor-only":
+        if _agent_session_reason(cfg):
+            return _fail("Budget reset requires a personal terminal.", codes.APPROVE_REFUSED)
+    else:
+        action = {"kind": "budget-reset", "project": st.root.name, "consults": consults}
+        outcome = enforce.approval_outcome(st, action, cfg, os.environ, True, 3, "Resetting the consult budget")
+        if outcome.code != codes.OK:
+            return _fail(outcome.message, outcome.code)
     st.append("budget-resets", {"consults_before": consults})
     print("Consult budget reset.")
     return codes.OK
@@ -307,7 +321,12 @@ def cmd_status(args):
         family = "unknown: consults will fail closed"
     root = lanes.project_root(os.getcwd())
     budget = cfg["budget"]
+    print(f"mode: {cfg['mode']}")
     print(f"builder family: {family}")
+    if family in config.FAMILIES:
+        print(f"advisor order: {', '.join(consult.order(cfg, family))} (the next is asked only when one gives no verdict)")
+        for seat, entry in sorted(cfg["seats"].get(family, {}).items()):
+            print(f"  only for {seat}: {entry['advisor']}")
     rolling = "" if budget["window_seconds"] is None else f"; a consult counts for {budget['window_seconds']} seconds"
     print(f"consults this window: {len(consult.window(st, cfg))} of {budget['per_window']} "
           f"(per decision: {budget['per_decision']}{rolling})")
@@ -316,6 +335,16 @@ def cmd_status(args):
     old = [name for name in hooks.HOOK_NAMES if hooks.stale(root, name)]
     if old:
         print(f"git hooks to reinstall (written by another interpreter or release): {', '.join(old)}")
+    if cfg["mode"] == "advisor-only":
+        print("No signed approvals. Lanes are advice. Protected files and terminal-only commands stay refused.")
+        if "pre-push" in present or "pre-push" in old:
+            print("Pushes: refused when a secret is found or the scan cannot run; everything else is a warning.")
+        else:
+            print("WARNING: pushes are NOT scanned for secrets here. Run `agentsitter install-hooks`.")
+        if gitpolicy.owner_mode(cfg, os.getcwd(), os.environ):
+            print("owner mode: ON for this repository. Pull request merges: another model family must approve "
+                  "the exact commit first.")
+        return codes.OK
     for line in _autonomy_status(cfg, root):
         print(line)
     anchor = config.allowed_signers_path(cfg, os.environ)
@@ -334,6 +363,12 @@ def cmd_status(args):
 def cmd_auto(args):
     cfg = config.load(os.environ)
     action = args.auto_action
+    if cfg["mode"] == "advisor-only" and action != "off":
+        if action == "status":
+            print(json.dumps({"enabled": False, "status": "inactive"}) if args.json else
+                  "Autonomous continuation: inactive in advisor-only mode")
+            return codes.OK
+        return _fail("Autonomous continuation requires governed mode.", codes.USAGE)
     if action == "status":
         info = auto.status(_state(), cfg, os.environ)
         if args.json:
@@ -423,6 +458,8 @@ def cmd_supervise(args):
     cwd, out = os.getcwd(), functools.partial(print, flush=True)
     if args.cleanup:
         return supervise.cleanup(cwd, os.environ, args.cleanup, out=out)
+    if cfg["mode"] == "advisor-only":
+        return _fail("Supervised runs require governed mode.", codes.USAGE)
     if args.resume:
         return supervise.resume(cwd, cfg, os.environ, args.resume, args.max_hours, args.max_consults,
                                 retry=args.retry, yes=args.yes, out=out)

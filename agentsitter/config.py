@@ -18,6 +18,8 @@ SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
 EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"})
 
 DEFAULTS = {
+    # Only the user configuration can select advisory operation.
+    "mode": "governed",
     # Who signs approvals. `identity` is the principal in the allowed-signers file.
     "approver": {
         "name": "the approver",
@@ -30,7 +32,8 @@ DEFAULTS = {
     # AGENTSITTER_HOST_FAMILY; unknown means every consult fails closed.
     "host_family": None,
     # Environment variables that prove which family is running, when present.
-    "family_markers": {"CLAUDECODE": "claude", "GEMINI_CLI": "gemini"},
+    "family_markers": {"CLAUDECODE": "claude", "GEMINI_CLI": "gemini", "CODEX_THREAD_ID": "codex",
+                       "ANTIGRAVITY_CONVERSATION_ID": "gemini"},
     # A consult counts against `per_window` for `window_seconds`, or until the approver resets the
     # budget when that is null. Attempts at one decision always count until a reset.
     "budget": {"per_decision": 2, "per_window": 6, "window_seconds": None},
@@ -41,34 +44,12 @@ DEFAULTS = {
         "codex": {"model": None, "timeout": 600},
         "grok": {"model": None, "timeout": 900},
     },
-    # seats[builder family][seat] -> which advisor family answers.
-    # A seat may also carry its own "model" and "timeout".
-    "seats": {
-        "claude": {
-            "architecture": {"advisor": "gemini"},
-            "ux": {"advisor": "gemini"},
-            "code": {"advisor": "codex"},
-            "tiebreak": {"advisor": "grok"},
-        },
-        "gemini": {
-            "architecture": {"advisor": "claude"},
-            "ux": {"advisor": "claude"},
-            "code": {"advisor": "codex"},
-            "tiebreak": {"advisor": "grok"},
-        },
-        "codex": {
-            "architecture": {"advisor": "claude"},
-            "ux": {"advisor": "gemini"},
-            "code": {"advisor": "grok"},
-            "tiebreak": {"advisor": "gemini"},
-        },
-        "grok": {
-            "architecture": {"advisor": "claude"},
-            "ux": {"advisor": "gemini"},
-            "code": {"advisor": "codex"},
-            "tiebreak": {"advisor": "gemini"},
-        },
-    },
+    # The one advisor order, for every builder and every seat. The builder's own family is
+    # skipped. The first one is asked; the next only when it gives no verdict.
+    "advisor_order": ["grok", "gemini", "claude", "codex"],
+    # seats[builder family][seat] -> one advisor instead of the order, for that seat only.
+    # An entry may also carry its own "model" and "timeout".
+    "seats": {},
     # Directory names that count as disposable anywhere below the project root.
     "scratch_dirs": [
         "scratch", "tmp", ".tmp", "temp", "node_modules", "dist", "build", "out",
@@ -343,6 +324,8 @@ def validate_supervise(section):
 
 
 def validate(cfg):
+    if cfg["mode"] not in ("governed", "advisor-only"):
+        raise ConfigError("mode must be governed or advisor-only")
     unknown = set(cfg) - set(DEFAULTS)
     if unknown:
         raise ConfigError(f"unknown config keys: {', '.join(sorted(unknown))}")
@@ -359,6 +342,10 @@ def validate(cfg):
         raise ConfigError(f"budget.window_seconds must be null or an integer between 1 and {MAX_WINDOW_SECONDS}")
     if not isinstance(cfg["approval"].get("ttl_seconds"), int) or cfg["approval"]["ttl_seconds"] < 1:
         raise ConfigError("approval.ttl_seconds must be a positive integer")
+    order = cfg["advisor_order"]
+    if not isinstance(order, list) or not all(isinstance(family, str) for family in order) \
+            or len(set(order)) != len(order) or not set(order) <= set(FAMILIES) or len(order) < 2:
+        raise ConfigError(f"advisor_order must list at least two of {', '.join(FAMILIES)}, each once")
     for builder, seats in cfg["seats"].items():
         if builder not in FAMILIES:
             raise ConfigError(f"seats names unknown builder family {builder!r}")
@@ -394,6 +381,15 @@ def validate(cfg):
     return cfg
 
 
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ConfigError(f"duplicate config key: {key}")
+        result[key] = value
+    return result
+
+
 def load(env=None):
     """Defaults, overlaid with the user config file when it exists."""
     env = os.environ if env is None else env
@@ -401,7 +397,7 @@ def load(env=None):
     path = config_path(env)
     if path.is_file():
         try:
-            override = json.loads(path.read_text(encoding="utf-8"))
+            override = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
         except (OSError, ValueError) as exc:
             raise ConfigError(f"cannot read {path}: {exc}") from exc
         if not isinstance(override, dict):
@@ -410,7 +406,13 @@ def load(env=None):
     elif env.get("AGENTSITTER_CONFIG"):
         raise ConfigError(f"AGENTSITTER_CONFIG points at a missing file: {path}")
     try:
-        return validate(cfg)
+        validate(cfg)
+        if cfg["mode"] == "advisor-only":
+            if env.get("AGENTSITTER_SUPERVISE_RUN"):
+                raise ConfigError("supervised sessions require governed mode")
+            if path != home(env) / ".config" / "agentsitter" / "config.json":
+                raise ConfigError("advisor-only requires the standard user config path")
+        return cfg
     except (AttributeError, KeyError, TypeError) as exc:
         # A section of the wrong type (null, a list, a string) surfaces here.
         raise ConfigError(f"{path} has a section of the wrong shape: {exc}") from exc

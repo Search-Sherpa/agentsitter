@@ -637,6 +637,33 @@ class PrMergeTest(OwnerFixture):
         self.assertIn("c.txt", left_out)
         self.assertLess(len(prmerge.review_brief("pr-merge:" + self.head(), "x", self.repo, cfg, 3000)), 3000)
 
+    def test_a_merge_brief_too_long_for_one_advisor_goes_to_the_next(self):
+        self.on_feature()
+        decision = "pr-merge:" + self.head()
+        cfg = config.merge(self.cfg, {"advisor_order": ["grok", "claude", "gemini", "codex"]})
+        env = dict(self.env, AGENTSITTER_HOST_FAMILY="codex")
+        asked, passed = [], []
+
+        def run(args, run_env, timeout, cwd):
+            asked.append(os.path.basename(args[1]))
+            return 0, "VERDICT: APPROVE\n", ""
+
+        def ask(settings):
+            return consult.consult_in_order(self.state, settings, env, decision, "code", "x", self.repo,
+                                            tell=passed.append, run=run)
+
+        with mock.patch.object(consult, "MAX_ARGUMENT_BYTES", 500):
+            result = ask(cfg)
+            self.assertEqual((result.status, result.advisor), ("verdict", "gemini"))
+            self.assertEqual(asked, ["ask-gemini.sh"])
+            self.assertEqual([p.advisor for p in passed], ["grok", "claude"])
+            self.assertIn("no room for the diff", passed[0].stderr)
+            # Nobody else was asked, so this is one attempt, with one record.
+            self.assertEqual([(r["advisor"], r.get("follows")) for r in self.state.records("consults")], [("gemini", None)])
+            with self.assertRaisesRegex(consult.ConsultError, "no room for the diff"):
+                ask(config.merge(cfg, {"advisor_order": ["grok", "claude"]}))
+        self.assertEqual(asked, ["ask-gemini.sh"])
+
     def test_a_review_of_another_commit_is_not_started(self):
         self.on_feature()
         old = self.head()

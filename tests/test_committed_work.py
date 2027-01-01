@@ -527,6 +527,15 @@ class CommittedWorkIsReviewedTest(Fixture):
         self.assertEqual(code, BLOCK)
         self.assertIn("2 unsigned commit(s)", message)
 
+    def test_advisor_only_mode_advises_until_a_verdict_closes_the_commits(self):
+        self.feature()
+        self.big()
+        self.cfg["mode"] = "advisor-only"
+        found = self.checkpoint()
+        self.assertEqual((found.status, found.code), ("advisor-only", 0))
+        consult._receipt_path(self.state, found.decision).write_text("{}", encoding="utf-8")
+        self.assertEqual([self.checkpoint().status for _ in range(2)], ["consulted", "routine"])
+
     def test_a_history_that_cannot_be_read_fails_closed(self):
         self.feature()
         self.big()

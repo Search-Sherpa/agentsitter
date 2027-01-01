@@ -5,6 +5,29 @@ description: How to work under agentsitter governance - keep building, consult a
 
 # Working under agentsitter
 
+Run `agentsitter status` first. It prints the mode and the advisor order for your
+session. Use that order, and do not pick an advisor by habit. Only the owner, the task or
+the project's own rules can name another reviewer for a question.
+
+If the mode is `advisor-only`:
+
+- Decide routine, reversible work yourself. For a decision you would otherwise bring to the
+  owner (design, product, architecture, code review), write a short brief and run
+  `agentsitter consult --seat <seat> --decision <id> --brief-file <file>`. It asks the
+  advisors in order until one gives a verdict. Check the answer against the files, decide,
+  log one line and keep going.
+- Add `--advisor <family>` only when the owner, the task or a project rule names that
+  reviewer. Never add it to get another answer after a verdict.
+- A verdict that rejects is an answer. Fix what it names; do not ask someone else instead.
+- If no advisor answers, continue with local evidence. A review that a rule or the task
+  requires is the exception: it stays open. For a merge that means no approval, no merge.
+- Never ask for a signature: this mode has none. A refused push names what it found. Take it
+  out of the branch history, then push again. Never use `--no-verify`.
+- Warnings are not permission. Live sites, spending, messages to people and deletions stay
+  with the owner under the project's own rules, whatever agentsitter or an advisor says.
+
+The procedure below applies in governed mode.
+
 You are a coding agent in a governed session. Keep working without waiting on
 the approver for routine and non-trivial decisions. Only irreversible actions
 wait for the approver, and even then you finish all the preparation first.
