@@ -10,6 +10,7 @@ from agentsitter import auto, consult, enforce, state
 
 from . import helpers
 from .test_autonomous_git import BLOCK, Fixture
+from .test_owner_repositories import OwnerFixture
 
 
 class CommittedWorkIsReviewedTest(Fixture):
@@ -534,7 +535,107 @@ class CommittedWorkIsReviewedTest(Fixture):
                 self.checkpoint()
 
 
-del Fixture  # so that it is not collected here again
+class MergeCommitsAreReviewedTest(OwnerFixture):
+    """In owner mode a merge of the default branch needs no signature. What main brings in was accepted
+    there; what the agent makes of it was not."""
+
+    BIG = "x = 1\n" * 400
+
+    def checkpoint(self):
+        return enforce.checkpoint(self.repo, self.cfg, self.env, self.state)
+
+    def start_merge(self, *options):
+        return self.git("merge", "--no-commit", "--no-ff", *options, "origin/main")
+
+    def conclude(self):
+        self.plain("add", "-A")
+        done = self.git("commit", "-q", "-m", "merge main")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(" ", self.plain("log", "-1", "--format=%P").stdout.strip(), "not a merge commit")
+
+    def assertCounts(self, lines):
+        found = self.checkpoint()
+        self.assertEqual(found.status, "consult-required", found)
+        self.assertIn(f"{lines} lines changed", found.message)
+        return found
+
+    def test_work_added_while_a_merge_is_concluded_is_counted_and_what_main_brought_in_is_not(self):
+        self.feature()
+        self.advance_main(data="main\n" * 900)
+        self.start_merge()
+        (self.repo / "big.py").write_text(self.BIG, encoding="utf-8")
+        self.conclude()
+        self.assertEqual(self.assertCounts(400).changes[0][0], "big.py")
+
+    def test_a_merge_that_changes_nothing_by_hand_is_routine(self):
+        for by_hand in (False, True):
+            with self.subTest(by_hand=by_hand):
+                self.plain("checkout", "-q", "-B", "feat", "main")
+                self.assertEqual(self.commit(f"small{by_hand}.py").returncode, 0)
+                self.advance_main(f"up{by_hand}.txt", "main\n" * 900)
+                if by_hand:
+                    self.start_merge()
+                    self.conclude()
+                else:
+                    done = self.git("merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.checkpoint().status, "routine")
+
+    def test_a_file_that_git_merges_from_both_sides_is_not_counted(self):
+        body = [f"line {n}\n" for n in range(900)]
+        self.advance_main("both.txt", "".join(body))
+        self.feature()
+        self.assertEqual(self.commit("both.txt", "".join(body[:-1] + ["mine\n"])).returncode, 0)
+        self.advance_main("both.txt", "".join(["theirs\n"] * 400 + body[400:]))
+        self.start_merge()
+        self.conclude()
+        self.assertEqual(self.checkpoint().status, "routine")
+
+    def test_resolving_a_conflict_counts_only_the_resolution(self):
+        for resolution, status in (("both\n", "routine"), ("both\n" + self.BIG, "consult-required")):
+            with self.subTest(status=status):
+                self.plain("checkout", "-q", "-B", "feat", "main")
+                self.assertEqual(self.commit("shared.txt", f"mine {status}\n").returncode, 0)
+                self.advance_main("shared.txt", f"theirs {status}\n")
+                self.advance_main(f"up{status}.txt", "main\n" * 900)
+                self.assertEqual(self.start_merge().returncode, 1, "expected a conflict")
+                (self.repo / "shared.txt").write_text(resolution, encoding="utf-8")
+                self.conclude()
+                self.assertEqual(self.checkpoint().status, status)
+
+    def test_a_merge_that_throws_away_what_main_brought_in_is_counted(self):
+        self.feature()
+        self.advance_main(data="main\n" * 900)
+        done = self.git("merge", "-q", "--no-ff", "-s", "ours", "-m", "merge main", "origin/main")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertCounts(900)
+
+    def test_work_before_and_inside_the_merge_adds_up_and_one_review_covers_both(self):
+        self.feature()
+        self.assertEqual(self.commit("big.py", "x = 1\n" * 200).returncode, 0)
+        self.advance_main()
+        self.start_merge()
+        (self.repo / "big.py").write_text(self.BIG, encoding="utf-8")
+        self.conclude()
+        found = self.assertCounts(400)
+        self.assertIn("2 unsigned commit(s)", found.message)
+        consult._receipt_path(self.state, found.decision).write_text("{}", encoding="utf-8")
+        self.assertEqual([self.checkpoint().status for _ in range(2)], ["consulted", "routine"])
+
+    def test_when_git_cannot_redo_the_merge_all_of_it_is_counted(self):
+        self.feature()
+        self.advance_main(data="main\n" * 900)
+        self.start_merge()
+        self.conclude()
+        real = enforce._git
+
+        def old_git(root, *args, **options):  # git before 2.38 has no `merge-tree --write-tree`
+            return real(root, *(("merge-tree", "--no-such-option") if args[0] == "merge-tree" else args), **options)
+        with mock.patch.object(enforce, "_git", old_git):
+            self.assertCounts(900)
+
+
+del Fixture, OwnerFixture  # so that they are not collected here again
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ otherwise a request is opened for the approver.
 """
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -399,7 +400,7 @@ def commit_records(root, env, git_dir=None, deadline=None):
 def record_waived_commit(root, env, action, git_dir):
     """Note a commit that the hook lets through unsigned, so that a later checkpoint still sees it.
 
-    The commit does not exist yet. Its parent and its tree name it exactly once it does."""
+    The commit does not exist yet. Its first parent and its tree name it once it does, a merge as well."""
     commit_records(root, env, git_dir).append("waived-commits", {"parent": action["parent"], "tree": action["tree"]})
 
 
@@ -447,16 +448,47 @@ def _waived(records):
 
 
 def _unreviewed_commits(root, cfg, env, records, deadline):
-    """The unsigned commits of this history that nobody has reviewed or accepted, newest first."""
+    """{commit: parents} of the unsigned ones in this history that nobody has reviewed or accepted, newest first."""
     waived = set() if env.get("AGENTSITTER_SUPERVISE_RUN") else _waived(records)  # a run reviews its own
     if not waived:
-        return []
+        return {}
     history = _history(root, cfg, deadline)
     here = {commit for commit, _, _ in history}
     # A review saw the files as they were at one commit. It says nothing about a history without that commit.
     done = {commit for r in _read_records(records, "reviewed-commits") if r.get("head") in here
             for commit in r.get("commits", [])}
-    return [commit for commit, parents, tree in history if (parents, tree) in waived and commit not in done]
+    return {commit: parents.split() for commit, parents, tree in history
+            if (parents.partition(" ")[0], tree) in waived and commit not in done}
+
+
+def _merged_by_git(root, parents, deadline):
+    """The tree that git makes of these two commits by itself, with its marks where they conflict.
+
+    When git cannot tell (before 2.38, or with more parents), the first parent: then all that the merge
+    brought in counts too, which asks for a review too many and never for one too few."""
+    if len(parents) == 2:
+        done = _git(root, "merge-tree", "--write-tree", "--allow-unrelated-histories", "--no-messages", "-z", *parents,
+                    deadline=deadline)
+        tree = done.stdout.split(b"\0")[0].decode("ascii", "replace")
+        if done.returncode in (0, 1) and CHECKPOINT_BASE_RE.fullmatch(tree):  # 1: there are conflicts
+            return tree
+    return parents[0]
+
+
+def _steps(root, commits, deadline):
+    """[(what it was, path)] for every path that each of these commits changed, the oldest commit first.
+
+    A merge changed what differs from the merge that git makes by itself."""
+    raw, tree = [], ("diff-tree", "-r", "--root", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames", "-z")
+    oldest_first = list(reversed(list(commits.items())))
+    for merge, group in itertools.groupby(oldest_first, key=lambda item: len(item[1]) > 1):
+        if merge:
+            for commit, parents in group:
+                raw += _names(_git_output(root, *tree, _merged_by_git(root, parents, deadline), commit, deadline=deadline))
+        else:
+            stdin = "".join(commit + "\n" for commit, _ in group).encode("ascii")
+            raw += _names(_git_output(root, *tree, "--stdin", deadline=deadline, stdin=stdin))
+    return list(zip(raw[::2], raw[1::2]))
 
 
 def _tree_with(root, start, entries, deadline):
@@ -487,10 +519,8 @@ def _before(root, head, commits, deadline):
     unsigned commits did to it earlier is in `earlier`: [(path, old mode, old id, new mode, new id)]."""
     if not commits:
         return head or _empty_tree(root, deadline), []
-    raw = _names(_git_output(root, "diff-tree", "--stdin", "--root", "-r", "--no-commit-id", "--raw", "--no-abbrev",
-                             "--no-renames", "-z", deadline=deadline, stdin="\n".join(commits).encode("ascii") + b"\n"))
     spans, earlier = {}, []
-    for info, path in reversed(list(zip(raw[::2], raw[1::2]))):  # the oldest first
+    for info, path in _steps(root, commits, deadline):
         old_mode, new_mode, old, new = info.lstrip(":").split()[:4]
         span = spans.get(path)
         if span and span[2:] == (old_mode, old):
@@ -626,7 +656,7 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     named = _git(root, "rev-parse", "--verify", "-q", "HEAD", deadline=deadline)
     head = named.stdout.decode("ascii", "replace").strip() if named.returncode == 0 else ""
     records = commit_records(root, env, deadline=deadline)
-    commits = _unreviewed_commits(root, cfg, env, records, deadline) if head and base is None else []
+    commits = _unreviewed_commits(root, cfg, env, records, deadline) if head and base is None else {}
     earlier = []
     if base in (None, "HEAD"):
         base, earlier = _before(root, head, commits, deadline)
@@ -693,7 +723,7 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
     if not reasons:
         return Outcome(codes.OK, 1, "routine", f"Change set is routine ({len(files)} files, {lines} lines).",
                        changes=tuple(held.items()))
-    since = f", with {len(commits)} unsigned commit(s) from {commits[-1][:12]} on," if commits else ""
+    since = f", with {len(commits)} unsigned commit(s) from {list(commits)[-1][:12]} on," if commits else ""
     what = f"This change set{since} (" + "; ".join(reasons) + ")"
     outcome = consult_outcome(state, cfg, "changeset:" + digest.hexdigest(), "code", 2, what)
     outcome.changes = tuple(held.items())
@@ -702,5 +732,5 @@ def checkpoint(cwd, cfg, env, state, base=None, deadline=None):
         for where in ((), ("--cached",)))
     if commits and outcome.whole:
         # All of it is in these commits, and a verdict on it is on record. Failed consults do not count here.
-        records.append("reviewed-commits", {"head": head, "commits": commits})
+        records.append("reviewed-commits", {"head": head, "commits": list(commits)})
     return outcome

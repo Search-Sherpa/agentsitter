@@ -483,8 +483,8 @@ of a feature branch runs no hook, so its commits are first checked when they are
 
 ### Review of committed work
 
-A commit that needed no signature is not reviewed by that. The `pre-commit` hook
-notes the parent and the tree of each such commit, for all worktrees of the
+A commit that needed no signature is not reviewed by that. The commit hooks
+note the first parent and the tree of each such commit, for all worktrees of the
 repository, and `agentsitter checkpoint` (also at `Stop`) counts them in until a review
 has covered them. Small commits add up.
 
@@ -492,6 +492,10 @@ has covered them. Small commits add up.
   commits touched put back to what it was before the first of them. So a person's own
   commits and what a merge brought in are left out. When somebody else changed
   the same file in between, what the unsigned commits did before and after that both count.
+- Of a merge that needed no signature (owner mode), what counts is the difference from the
+  merge that git makes by itself: work added to it, what it leaves out, and how conflicts
+  were resolved. Git older than 2.38 cannot redo a merge, so there all that it brought in
+  counts.
 - A commit that a protected branch of an allowed remote holds is settled.
 - The decision id is made of git's own ids for what each changed path was and is.
   Staging or committing the same work does not change it, so one review does for both.

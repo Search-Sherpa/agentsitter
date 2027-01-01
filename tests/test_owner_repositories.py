@@ -686,7 +686,7 @@ class NotListedTest(OwnerFixture):
         self.assertIn("owner mode: off while GIT_CONFIG_COUNT is set in the environment", self.cli("status").stdout)
 
 
-del Fixture, OwnerFixture  # so that they are not collected here again
+del Fixture  # so that it is not collected here again
 
 if __name__ == "__main__":
     unittest.main()

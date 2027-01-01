@@ -114,7 +114,8 @@ Review and enforcement.
 
 - `agentsitter checkpoint` and the `Stop` hook now also cover commits that went
   through without a signature, until a consult verdict covers them. Before, the same
-  work needed a review only as long as it was not committed.
+  work needed a review only as long as it was not committed. Of an owner-mode merge they
+  count what differs from the merge that git makes by itself.
 - The decision id of a change set no longer depends on what is staged or committed.
   A verdict from before this change does not carry over.
 - `python -m agentsitter.__main__`, `python agentsitter/__main__.py`,
