@@ -536,6 +536,20 @@ class CommittedWorkIsReviewedTest(Fixture):
         consult._receipt_path(self.state, found.decision).write_text("{}", encoding="utf-8")
         self.assertEqual([self.checkpoint().status for _ in range(2)], ["consulted", "routine"])
 
+    def test_changes_on_two_branches_do_not_cancel_each_other_out(self):
+        self.feature("one")
+        self.big("same.py")
+        self.plain("checkout", "-q", "-b", "two", "main")
+        self.human_commit("other.py", "x\n")
+        self.human_commit("same.py", "x = 1\n" * 400)
+        self.plain("rm", "-q", "same.py")
+        self.assertEqual(self.git("commit", "-q", "-m", "drop it").returncode, 0)
+        self.plain("checkout", "-q", "one")
+        self.plain("merge", "-q", "--no-commit", "--no-ff", "two")
+        self.plain("commit", "-q", "--no-verify", "-m", "merge two")
+        self.assertTrue((self.repo / "same.py").exists())
+        self.assertEqual(self.checkpoint().status, "consult-required")
+
     def test_a_history_that_cannot_be_read_fails_closed(self):
         self.feature()
         self.big()
@@ -628,14 +642,40 @@ class MergeCommitsAreReviewedTest(OwnerFixture):
         self.conclude()
         found = self.assertCounts(400)
         self.assertIn("2 unsigned commit(s)", found.message)
+        self.assertNotIn("then", dict(found.changes)["big.py"], "one change, from before the first commit to now")
         consult._receipt_path(self.state, found.decision).write_text("{}", encoding="utf-8")
         self.assertEqual([self.checkpoint().status for _ in range(2)], ["consulted", "routine"])
 
-    def test_when_git_cannot_redo_the_merge_all_of_it_is_counted(self):
+    def test_keeping_a_file_that_main_deleted_is_counted(self):
+        self.advance_main("pyproject.toml", "x\n")
         self.feature()
-        self.advance_main(data="main\n" * 900)
-        self.start_merge()
+        self.human_commit("pyproject.toml", "y\n")
+        self.plain("checkout", "-q", "main")
+        self.plain("rm", "-q", "pyproject.toml")
+        self.advance_main()
+        self.plain("checkout", "-q", "feat")
+        self.assertEqual(self.start_merge().returncode, 1, "expected a conflict")
         self.conclude()
+        self.assertIn("sensitive paths: pyproject.toml", self.checkpoint().message)
+
+    def test_keeping_one_side_of_a_binary_conflict_is_counted(self):
+        self.feature()
+        self.human_commit("pyproject.toml", "mine\0\n")
+        self.advance_main("pyproject.toml", "theirs\0\n")
+        self.assertEqual(self.start_merge().returncode, 1, "expected a conflict")
+        self.conclude()
+        self.assertIn("sensitive paths: pyproject.toml", self.checkpoint().message)
+
+    def test_when_git_cannot_redo_the_merge_all_of_it_is_counted(self):
+        for strategy in ((), ("-s", "ours")):  # one keeps what main brought in, the other drops it
+            with self.subTest(strategy=strategy):
+                self.plain("checkout", "-q", "-B", "feat", "main")
+                self.advance_main(f"up{len(strategy)}.txt", "main\n" * 900)
+                self.start_merge(*strategy)
+                self.conclude()
+                self.without_merge_tree()
+
+    def without_merge_tree(self):
         real = enforce._git
 
         def old_git(root, *args, **options):  # git before 2.38 has no `merge-tree --write-tree`

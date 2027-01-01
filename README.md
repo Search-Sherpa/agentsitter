@@ -549,8 +549,8 @@ has covered them. Small commits add up.
   the same file in between, what the unsigned commits did before and after that both count.
 - Of a merge that needed no signature (owner mode), what counts is the difference from the
   merge that git makes by itself: work added to it, what it leaves out, and how conflicts
-  were resolved. Git older than 2.38 cannot redo a merge, so there all that it brought in
-  counts.
+  were resolved, also when one side was kept as it was. Git older than 2.38 cannot redo a
+  merge, so there every difference from either side counts.
 - A commit that a protected branch of an allowed remote holds is settled.
 - The decision id is made of git's own ids for what each changed path was and is.
   Staging or committing the same work does not change it, so one review does for both.
