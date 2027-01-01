@@ -543,8 +543,26 @@ class CommittedWorkIsReviewedTest(Fixture):
         self.plain("commit", "-q", "--no-verify", "-m", "a person drops it")
         self.human_commit("same.py", "x = 1\n" * 400)
         self.plain("rm", "-q", "same.py")
+        self.assertEqual(self.checkpoint().status, "consult-required", "before the commit")
         self.assertEqual(self.git("commit", "-q", "-m", "drop it").returncode, 0)
         self.assertEqual(self.checkpoint().status, "consult-required")
+
+    def test_auto_mode_works_before_the_first_commit(self):
+        self.plain("checkout", "-q", "--orphan", "feat")
+        self.plain("rm", "-q", "-r", "-f", ".")
+        auto.enable(self.state, self.cfg, self.repo, self.repo, plan=None, ttl=1200)
+        (self.repo / "small.py").write_text("x\n", encoding="utf-8")
+        done = self.auto_stop()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        (self.repo / "big.py").write_text("x = 1\n" * 400, encoding="utf-8")
+        before = self.auto_stop()
+        self.assertEqual(before.returncode, BLOCK, before.stderr)
+        self.assertIn("401 lines", before.stderr)
+        self.plain("add", "-A")
+        self.plain("commit", "-q", "--no-verify", "-m", "the first commit")
+        after = self.auto_stop()
+        self.assertEqual(after.returncode, BLOCK, after.stderr)
+        self.assertIn("401 lines", after.stderr)
 
     def test_changes_on_two_branches_do_not_cancel_each_other_out(self):
         self.feature("one")
@@ -712,6 +730,37 @@ class MergeCommitsAreReviewedTest(OwnerFixture):
         self.start_merge()
         self.plain("rm", "-q", "-f", "pyproject.toml")
         self.conclude()
+        self.assertIn("sensitive paths: pyproject.toml", self.checkpoint().message)
+
+    def test_a_file_that_git_does_not_merge_by_lines_is_compared_with_both_sides(self):
+        self.advance_main(".gitattributes", "data.lock -merge\n")
+        self.advance_main("data.lock", "start\n")
+        self.feature()
+        self.human_commit("data.lock", "start\nmine\n")
+        self.advance_main("data.lock", "start\n" + "theirs\n" * 400)
+        self.assertEqual(self.start_merge().returncode, 1, "expected a conflict")
+        (self.repo / "data.lock").write_bytes(b"start\nmine\nmore\n")
+        self.conclude()
+        self.assertEqual(self.checkpoint().status, "consult-required")
+
+    def test_removing_again_what_main_removed_and_put_back_counts(self):
+        self.advance_main("pyproject.toml", "x\n")
+        self.feature()
+        self.plain("rm", "-q", "pyproject.toml")
+        self.plain("commit", "-q", "--no-verify", "-m", "a person drops it")
+        self.assertEqual(self.commit("pyproject.toml", "x\n").returncode, 0)
+        for change in ("drop", "restore"):
+            self.plain("checkout", "-q", "main")
+            if change == "drop":
+                self.plain("rm", "-q", "pyproject.toml")
+                self.plain("commit", "-q", "--no-verify", "-m", "main drops it")
+            self.advance_main(*(("m.txt", "m\n") if change == "drop" else ("pyproject.toml", "x\n")))
+            self.plain("checkout", "-q", "feat")
+            done = self.git("merge", "-q", "--no-ff", "-m", "merge main", "origin/main")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertEqual((self.repo / "pyproject.toml").exists(), change == "restore")
+        self.plain("rm", "-q", "pyproject.toml")
+        self.assertEqual(self.git("commit", "-q", "-m", "drop it again").returncode, 0)
         self.assertIn("sensitive paths: pyproject.toml", self.checkpoint().message)
 
     def test_when_git_cannot_redo_the_merge_all_of_it_is_counted(self):

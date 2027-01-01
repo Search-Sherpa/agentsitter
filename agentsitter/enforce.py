@@ -618,7 +618,7 @@ def _merge_steps(root, commit, parents, by_parent, seen, deadline):
     makes by itself. `by_parent` is how it differs from each parent, `seen` what each of those follows.
 
     Where git has no answer of its own, the result is compared with every parent. That is so for a conflict
-    between more than the lines of a file, or one that left one side in place, and for the whole merge when
+    between more than the lines of a file, one for which git put one side in place, and for the whole merge when
     git cannot redo it (before 2.38, or with more than two parents). It may ask for a review too many."""
     steps, unsettled = [], None
     if len(parents) == 2:
@@ -629,11 +629,13 @@ def _merge_steps(root, commit, parents, by_parent, seen, deadline):
             changed = _tree_changes(root, tree, commit, deadline)  # the marks of a conflict are in `tree`
             # Git moves a file that is in the way of a folder to `<name>~<commit>`.
             moved = re.compile("~(?:" + "|".join(parents) + r")(?:_\d+)?$")
-            stages = {}
+            sides = {}  # {path: what each of the two sides holds}
             for info, path in (entry.split("\t", 1) for entry in conflicts):
-                stages.setdefault(path, set()).add(info.split()[2])
-            unsettled = {path for path in stages if path not in changed or not {"2", "3"} <= stages[path]}
-            unsettled.update(path for path in {*stages, *changed} if moved.search(path))
+                _, blob, stage = info.split()
+                sides.setdefault(path, []).extend([blob] if stage in "23" else [])
+            unsettled = {path for path, blobs in sides.items()
+                         if path not in changed or len(blobs) < 2 or changed[path].split()[2] in blobs}
+            unsettled.update(path for path in {*sides, *changed} if moved.search(path))
             unsettled.update([moved.sub("", path) for path in unsettled])
             settled = {path: info for path, info in changed.items() if path not in unsettled}
             if settled:
@@ -666,7 +668,8 @@ def _folders(path):
 
 
 def _spans(root, commits, history, deadline):
-    """(spans, earlier): what the unsigned commits did to each path, {path: (old mode, old id, new mode, new id)}.
+    """What the unsigned commits did to each path: (spans, earlier, the paths that somebody else changed since).
+    A span is {path: (old mode, old id, new mode, new id)}.
 
     Two changes of a path are one when the second starts from the first: it has that commit in its past, and
     nobody else changed the path on the way. Otherwise the first goes to `earlier`, and both count. Equal
@@ -680,13 +683,16 @@ def _spans(root, commits, history, deadline):
         by_parent = [next(changes) for _ in seen]
         past[commit] = functools.reduce(operator.or_, seen) | mine.get(commit, 0)
         if commit not in mine:
-            for changed, follows in zip(by_parent, seen):
-                for path in changed:
-                    if last.get(path, 0) & follows:
-                        del last[path]
-            continue
-        steps = (_merge_steps(root, commit, parents, by_parent, seen, deadline) if len(parents) > 1
-                 else [(info, path, seen[0]) for path, info in by_parent[0].items()])
+            steps = []
+        elif len(parents) > 1:
+            steps = _merge_steps(root, commit, parents, by_parent, seen, deadline)
+        else:
+            steps = [(info, path, seen[0]) for path, info in by_parent[0].items()]
+        own = {path for _, path, _ in steps}
+        for changed, follows in zip(by_parent, seen):
+            for path in changed:
+                if path not in own and last.get(path, 0) & follows:
+                    last[path] = 0  # somebody else changed it, or a merge brought that in
         for info, path, follows in steps:
             old_mode, new_mode, old, new = info.lstrip(":").split()[:4]
             span = spans.get(path)
@@ -696,7 +702,7 @@ def _spans(root, commits, history, deadline):
                 earlier += [(path, *span)] if span else []
                 spans[path] = old_mode, old, new_mode, new
             last[path] = mine[commit]
-    return spans, earlier
+    return spans, earlier, {path for path, commit in last.items() if not commit}
 
 
 def _before(root, head, commits, history, deadline):
@@ -708,7 +714,7 @@ def _before(root, head, commits, history, deadline):
     unsigned commits did to it earlier is in `earlier`: [(path, old mode, old id, new mode, new id)]."""
     if not commits:
         return head or _empty_tree(root, deadline), []
-    spans, earlier = _spans(root, commits, history, deadline)
+    spans, earlier, changed_since = _spans(root, commits, history, deadline)
     now, files = dict.fromkeys(spans, ("000000", "0" * len(head))), set()
     for entry in _names(_git_output(root, "ls-tree", "-r", "-z", "--full-tree", head, deadline=deadline)):
         info, path = entry.split("\t", 1)
@@ -717,7 +723,7 @@ def _before(root, head, commits, history, deadline):
         else:
             files.add(path)
     for path, span in spans.items():
-        if span[2:] != now[path]:  # somebody else had the last word
+        if path in changed_since or span[2:] != now[path]:  # somebody else had the last word
             earlier.append((path, *span))
             spans[path] = now[path] * 2
     # A tree cannot hold a path that was a file and is a folder of another one. Such a path stays as it is now.
@@ -811,7 +817,8 @@ def checkpoint_since(cwd, cfg, env, state, start, deadline=None, cumulative_firs
         return ordinary
     root = lanes.project_root(cwd, timeout=_remaining_timeout(deadline))
     records = commit_records(root, env, deadline=deadline)
-    since = [commit for commit, _, _ in _history(root, cfg, deadline, start)]
+    born = _git(root, "rev-parse", "--verify", "-q", "HEAD", deadline=deadline).returncode == 0
+    since = [commit for commit, _, _ in _history(root, cfg, deadline, start)] if born else []
     done = {r.get("head") for r in _read_records(records, "covered-since") if r.get("start") == start}
     base = next((commit for commit in since if commit in done), start)
     outcome = checkpoint(cwd, cfg, env, state, base=base, deadline=deadline)
