@@ -394,3 +394,44 @@ def _scan_commits(git, commits, max_file_bytes, *, push=False):
             findings.append(f"{label}: {path} (commit {commit[:12]})")
     git.check_time()  # the last blob may have taken the scan past its deadline
     return findings
+
+
+def scan_staged(git):
+    """Scan staged blobs (ACMR, NUL-delimited) in `git`'s repository.
+
+    Returns (findings, scanned_count). Findings name only a label and path, never the
+    matched secret text. Raises ScanError when git cannot list or read staged blobs.
+    """
+    raw = git.run(["diff", "--cached", "-z", "--no-renames", "--diff-filter=ACMR", "--name-only"]).stdout
+    paths = [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\0") if part]
+    findings = []
+    for rel in paths:
+        git.check_time()
+        label = sensitive_name(rel)
+        if label:
+            findings.append(f"{label}: {rel}")
+        data = git.run(["show", f":{rel}"]).stdout
+        for hit in content_findings(data):
+            findings.append(f"{hit}: {rel}")
+    return findings, len(paths)
+
+
+def scan_paths(paths):
+    """Scan explicit filesystem paths as raw bytes.
+
+    Returns (findings, scanned_count). Raises ScanError if any path cannot be read.
+    """
+    findings = []
+    for path in paths:
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            raise ScanError(f"cannot read {path}: {exc}") from None
+        norm = str(path).replace("\\", "/")
+        label = sensitive_name(norm)
+        if label:
+            findings.append(f"{label}: {norm}")
+        for hit in content_findings(data):
+            findings.append(f"{hit}: {norm}")
+    return findings, len(paths)
