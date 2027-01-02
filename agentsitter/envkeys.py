@@ -1,18 +1,20 @@
 """Parse environment variable key names from a dotenv file without exposing values.
 
 Standard library only. Never prints or returns any value bytes. Handles single-quoted,
-double-quoted, multiline quoted, and multiline unquoted JSON object/array values so
-lines inside a value (such as PEM private keys or trailing base64 lines with `=` padding)
-can never be mistaken for variable names.
+double-quoted, backtick-quoted, unquoted PEM blocks, and multiline unquoted JSON
+object/array values; lines with empty values that match base64 padding shapes are
+skipped as an extra defense against malformed multiline pastes.
 """
 
 import re
 
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]+-----")
+PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]+-----")
 
 
 def _consume_quoted(text, index, quote):
-    """Advance past a single- or double-quoted value starting at the opening quote."""
+    """Advance past a single-, double-, or backtick-quoted value starting at the opener."""
     size = len(text)
     index += 1
     while index < size:
@@ -53,9 +55,26 @@ def _consume_structured(text, index, opener, closer):
     return size
 
 
+def _consume_pem(text, index):
+    """Advance past an unquoted PEM block ending at its matching END marker."""
+    end = PEM_END_RE.search(text, index)
+    if end is None:
+        return len(text)
+    return _consume_to_eol(text, end.end())
+
+
 def _consume_to_eol(text, index):
     nl = text.find("\n", index)
     return len(text) if nl < 0 else nl + 1
+
+
+def _looks_like_base64_pad_line(lhs, rhs):
+    """True for a malformed trailing base64 line (`<mixed-alnum>=` or `<mixed-alnum>==`)."""
+    if rhs not in ("", "="):
+        return False
+    if len(lhs) < 24 or "_" in lhs:
+        return False
+    return any(c.islower() for c in lhs) and any(c.isupper() for c in lhs)
 
 
 def _consume_value(text, index):
@@ -68,7 +87,7 @@ def _consume_value(text, index):
     ch = text[index]
     if ch in ("\n", "\r"):
         return _consume_to_eol(text, index)
-    if ch in ("'", '"'):
+    if ch in ("'", '"', "`"):
         index = _consume_quoted(text, index, ch)
         return _consume_to_eol(text, index)
     if ch == "{":
@@ -77,6 +96,11 @@ def _consume_value(text, index):
     if ch == "[":
         index = _consume_structured(text, index, "[", "]")
         return _consume_to_eol(text, index)
+    line_end = text.find("\n", index)
+    if line_end < 0:
+        line_end = size
+    if PEM_BEGIN_RE.search(text, index, line_end):
+        return _consume_pem(text, index)
     return _consume_to_eol(text, index)
 
 
@@ -88,7 +112,6 @@ def parse_env_keys(text):
     size = len(text)
     index = 0
     while index < size:
-        # Skip horizontal whitespace at start of line.
         while index < size and text[index] in " \t":
             index += 1
         if index >= size:
@@ -104,15 +127,20 @@ def parse_env_keys(text):
         line_end = text.find("\n", index)
         if line_end < 0:
             line_end = size
+
         eq = text.find("=", index, line_end)
         if eq < 0:
-            index = _consume_to_eol(text, index)
+            if PEM_BEGIN_RE.search(text, index, line_end):
+                index = _consume_pem(text, index)
+            else:
+                index = _consume_to_eol(text, index)
             continue
 
         lhs = text[index:eq].strip()
+        rhs = text[eq + 1:line_end].strip()
         if lhs.startswith("export ") or lhs.startswith("export\t"):
             lhs = lhs[6:].strip()
-        if KEY_RE.match(lhs):
+        if KEY_RE.match(lhs) and not _looks_like_base64_pad_line(lhs, rhs):
             keys.add(lhs)
             index = _consume_value(text, eq + 1)
         else:

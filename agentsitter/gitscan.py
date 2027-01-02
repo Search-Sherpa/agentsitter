@@ -397,23 +397,55 @@ def _scan_commits(git, commits, max_file_bytes, *, push=False):
 
 
 def scan_staged(git):
-    """Scan staged blobs (ACMR, NUL-delimited) in `git`'s repository.
+    """Scan staged blobs (ACMRT, NUL-delimited, reading by blob id) in `git`'s repository.
 
-    Returns (findings, scanned_count). Findings name only a label and path, never the
-    matched secret text. Raises ScanError when git cannot list or read staged blobs.
+    Skips submodule gitlinks (mode 160000). Uses `git diff --cached --raw -z` and
+    `read_blobs()` so crafted filenames such as `0:notes.txt` cannot be misparsed by
+    `git show :<path>`. Returns (findings, scanned_count). Raises ScanError when git
+    cannot list or read staged blobs.
     """
-    raw = git.run(["diff", "--cached", "-z", "--no-renames", "--diff-filter=ACMR", "--name-only"]).stdout
-    paths = [part.decode("utf-8", "surrogateescape") for part in raw.split(b"\0") if part]
+    raw = git.run(
+        ["diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--diff-filter=ACMRT"]
+    ).stdout
+    parts = raw.split(b"\0")
+    entries = []
+    idx = 0
+    while idx < len(parts):
+        meta = parts[idx]
+        idx += 1
+        if not meta:
+            continue
+        if idx >= len(parts):
+            raise ScanError("git diff --raw -z returned an entry without a path")
+        path = parts[idx].decode("utf-8", "surrogateescape")
+        idx += 1
+        # Format: ":<oldmode> <newmode> <oldsha> <newsha> <status>"
+        fields = meta.decode("ascii", "replace").lstrip(":").split()
+        if len(fields) < 5:
+            raise ScanError("git diff --raw -z returned a malformed entry")
+        new_mode, new_sha = fields[1], fields[3]
+        if new_mode == "160000" or is_zero(new_sha):
+            continue
+        entries.append((path, new_sha))
+
     findings = []
-    for rel in paths:
+    by_blob = {}
+    for rel, blob in entries:
         git.check_time()
         label = sensitive_name(rel)
         if label:
             findings.append(f"{label}: {rel}")
-        data = git.run(["show", f":{rel}"]).stdout
-        for hit in content_findings(data):
-            findings.append(f"{hit}: {rel}")
-    return findings, len(paths)
+        by_blob.setdefault(blob, []).append(rel)
+
+    blobs = sorted(by_blob)
+    sizes = blob_sizes(git, blobs)
+    for blob, data in read_blobs(git, blobs, sizes):
+        git.check_time()
+        hits = content_findings(data)
+        for rel in by_blob[blob]:
+            for hit in hits:
+                findings.append(f"{hit}: {rel}")
+    return findings, len(entries)
 
 
 def scan_paths(paths):
