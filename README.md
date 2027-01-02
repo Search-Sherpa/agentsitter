@@ -536,6 +536,36 @@ of the diff against the default branch; a pull request with another base is not 
 apart. The commit pin holds, whichever pull request the number names. A fast-forward
 of a feature branch runs no hook, so its commits are first checked when they are pushed.
 
+### Review of committed work
+
+A commit that needed no signature is not reviewed by that. The commit hooks
+note the first parent and the tree of each such commit, for all worktrees of the
+repository, and `agentsitter checkpoint` (also at `Stop`) counts them in until a review
+has covered them. Small commits add up.
+
+- The change set is what differs from this: the files of `HEAD`, with every path those
+  commits touched put back to what it was before the first of them. So a person's own
+  commits and what a merge brought in are left out. When somebody else changed
+  the same file in between, what the unsigned commits did before and after that both count.
+- Of a merge that needed no signature (owner mode), what counts is the difference from the
+  merge that git makes by itself: work added to it, what it leaves out, and how conflicts
+  were resolved, also when one side was kept as it was. Git older than 2.38 cannot redo a
+  merge, so there every difference from either side counts.
+- A commit that a protected branch of an allowed remote holds is settled.
+- The decision id is made of git's own ids for what each changed path was and is.
+  Staging or committing the same work does not change it, so one review does for both.
+  It covers the result, not a step in between that was undone.
+- A verdict closes the commits once nothing is left staged, changed or untracked. Two
+  failed consults let the agent finish, but close nothing: the commits count again with
+  the next ones. A verdict given on one branch says nothing about a branch that does not
+  hold the commit it was given at.
+- Commits of a supervised run are exempt. The run has each of them reviewed.
+
+Limits. The checkpoint looks at the branch that is checked out; work left on another
+branch counts when that branch is checked out again. An amend, a rebase and a cherry-pick
+make new commits that the hook has no note of. They need a signature here, and with it
+the signer takes the place of the review. Only the newest 10000 commits are read.
+
 ## Autonomous continuation mode (opt-in)
 
 By default the `Stop` hook only checks the working tree once per stop. If you
@@ -716,7 +746,7 @@ of yours in any of its worktrees looks like tampering and halts the run.
 | `agentsitter classify -- CMD...` | Print the lane of a command and the rules it matched. Changes nothing. |
 | `agentsitter check [--json] -- CMD...` | Say whether a command may run now and what to do if not. Opens an approval request for lane 3. Does not use up an approval. |
 | `agentsitter run -- CMD...` | Run the command with bash only if its lane allows it now. Uses up the approval it relies on, after checking that bash starts, so a broken bash path does not cost an approval. Exits with the command's own code when it runs. One argument after `--` is a shell command line, taken as written (`agentsitter run -- "make build && make test"`). Several arguments are separate words and stay separate, except a bare operator such as `&&`. The same holds for `classify` and `check`. |
-| `agentsitter checkpoint [--json]` | Check the uncommitted change set of the current repository, including untracked files. Lane 2 when it is large or touches sensitive paths. |
+| `agentsitter checkpoint [--json]` | Check the change set of the current repository: what is not committed, untracked files included, and every commit that went through without a signature and that no review has covered. Lane 2 when it is large or touches sensitive paths. |
 | `agentsitter requests [--json] [--cwd DIR]` | List pending approval requests of this project, or of the worktree `--cwd` names. |
 | `agentsitter approve REQUEST_ID [--key PATH] [--cwd DIR]` | Approver only. Show the request and sign it after a `y`. The key defaults to `approver.signing_key`. A request of another worktree is found only when `--cwd` names that worktree. |
 | `agentsitter supervise --manifest PATH [--builder FAMILY] [--branch NAME] [--base REF] [--max-hours H] [--max-consults N] [--worktree-root PATH] [--dry-run] [--yes]` | Approver only. Check everything, show the plan, and run the tasks. See [Supervised runs](#supervised-runs-opt-in). |

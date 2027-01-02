@@ -970,9 +970,9 @@ def _release_or_final_checkpoint(cwd, root, cfg, env, st, snapshot, deadline, ex
             head_now = ""
         if head_now and head_now != snapshot["start_head"]:
             try:
-                outcome = enforce.checkpoint(
-                    cwd, cfg, env, st, base=snapshot["start_head"], deadline=deadline
-                )
+                # It blocks once only, so with what no later stop would ask for.
+                outcome = enforce.checkpoint_since(cwd, cfg, env, st, snapshot["start_head"], deadline=deadline,
+                                                   cumulative_first=True)
             except enforce.CheckpointError:
                 outcome = None
             if outcome is not None and (
@@ -1205,11 +1205,10 @@ def on_stop(payload, cfg, env, st):
 
     # Step 10: checkpoint check (all unblocked tasks done or ad-hoc mode).
     try:
-        outcome = enforce.checkpoint(cwd, cfg, env, st, deadline=deadline)
-        if outcome.code == codes.OK and snapshot["start_head"]:
-            _, head_now = _current_head(root, deadline=deadline)
-            if head_now and head_now != snapshot["start_head"]:
-                outcome = enforce.checkpoint(cwd, cfg, env, st, base=snapshot["start_head"], deadline=deadline)
+        if snapshot["start_head"]:
+            outcome = enforce.checkpoint_since(cwd, cfg, env, st, snapshot["start_head"], deadline=deadline)
+        else:
+            outcome = enforce.checkpoint(cwd, cfg, env, st, deadline=deadline)
     except (enforce.CheckpointError, FingerprintError) as exc:
         if not stalled_this_stop:
             stalled = snapshot["stalled_nudges"] + 1
