@@ -394,3 +394,78 @@ def _scan_commits(git, commits, max_file_bytes, *, push=False):
             findings.append(f"{label}: {path} (commit {commit[:12]})")
     git.check_time()  # the last blob may have taken the scan past its deadline
     return findings
+
+
+def scan_staged(git):
+    """Scan staged blobs (ACMRT, NUL-delimited, reading by blob id) in `git`'s repository.
+
+    Skips submodule gitlinks (mode 160000). Uses `git diff --cached --raw -z` and
+    `read_blobs()` so crafted filenames such as `0:notes.txt` cannot be misparsed by
+    `git show :<path>`. Returns (findings, scanned_count). Raises ScanError when git
+    cannot list or read staged blobs.
+    """
+    raw = git.run(
+        ["-c", "diff.relative=false", "diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--diff-filter=ACMRT"]
+    ).stdout
+    parts = raw.split(b"\0")
+    entries = []
+    idx = 0
+    while idx < len(parts):
+        meta = parts[idx]
+        idx += 1
+        if not meta:
+            continue
+        if idx >= len(parts):
+            raise ScanError("git diff --raw -z returned an entry without a path")
+        path = parts[idx].decode("utf-8", "surrogateescape")
+        idx += 1
+        # Format: ":<oldmode> <newmode> <oldsha> <newsha> <status>"
+        fields = meta.decode("ascii", "replace").lstrip(":").split()
+        if len(fields) < 5:
+            raise ScanError("git diff --raw -z returned a malformed entry")
+        new_mode, new_sha = fields[1], fields[3]
+        if new_mode == "160000" or is_zero(new_sha):
+            continue
+        entries.append((path, new_sha))
+
+    findings = []
+    by_blob = {}
+    for rel, blob in entries:
+        git.check_time()
+        safe_rel = rel.replace("\r", "\\r").replace("\n", "\\n")
+        label = sensitive_name(rel)
+        if label:
+            findings.append(f"{label}: {safe_rel}")
+        by_blob.setdefault(blob, []).append(safe_rel)
+
+    blobs = sorted(by_blob)
+    sizes = blob_sizes(git, blobs)
+    for blob, data in read_blobs(git, blobs, sizes):
+        git.check_time()
+        hits = content_findings(data)
+        for safe_rel in by_blob[blob]:
+            for hit in hits:
+                findings.append(f"{hit}: {safe_rel}")
+    return findings, len(entries)
+
+
+def scan_paths(paths):
+    """Scan explicit filesystem paths as raw bytes.
+
+    Returns (findings, scanned_count). Raises ScanError if any path cannot be read.
+    """
+    findings = []
+    for path in paths:
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError as exc:
+            raise ScanError(f"cannot read {path}: {exc}") from None
+        norm = str(path).replace("\\", "/")
+        safe_norm = norm.replace("\r", "\\r").replace("\n", "\\n")
+        label = sensitive_name(norm)
+        if label:
+            findings.append(f"{label}: {safe_norm}")
+        for hit in content_findings(data):
+            findings.append(f"{hit}: {safe_norm}")
+    return findings, len(paths)

@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import auto, codes, config, consult, enforce, gate, gitpolicy, hooks, lanes, report, runs, state
+from . import auto, codes, config, consult, enforce, envkeys, gate, gitpolicy, gitscan, hooks, lanes, report, runs, state
 
 
 def _fail(message, code):
@@ -82,6 +82,58 @@ def cmd_consult(args):
     print(f"Advisor: {args.seat} via {result.advisor} | Verdict: {result.verdict or result.status} | "
           "Decide, verify against the files, and log your action.", file=sys.stderr)
     return result.code
+
+
+def cmd_gitscan(args):
+    if args.paths:
+        if args.cwd is not None:
+            raise UsageError("--cwd cannot be combined with --paths")
+        try:
+            findings, scanned = gitscan.scan_paths(args.paths)
+        except gitscan.ScanError as exc:
+            return _fail(str(exc), codes.USAGE)
+        mode = "paths"
+    else:
+        cwd = args.cwd or os.getcwd()
+        if not os.path.isdir(cwd):
+            raise UsageError(f"--cwd is not a directory: {cwd}")
+        try:
+            findings, scanned = gitscan.scan_staged(gitscan.Git(cwd=cwd))
+        except gitscan.ScanError as exc:
+            return _fail(str(exc), codes.USAGE)
+        mode = "staged"
+    if args.json:
+        print(json.dumps({"mode": mode, "scanned": scanned, "findings": findings}, sort_keys=True))
+    elif findings:
+        for item in findings:
+            print(f"FINDING: {item}", file=sys.stderr)
+        print(f"gitscan FAIL: {len(findings)} finding(s) across {scanned} {mode} file(s)", file=sys.stderr)
+    else:
+        print(f"gitscan PASS: 0 findings across {scanned} {mode} file(s)")
+    return 1 if findings else codes.OK
+
+
+def cmd_envkeys(args):
+    path = Path(os.path.expanduser(args.file))
+    if not path.is_file():
+        return _fail(f"env file not found: {path}", codes.USAGE)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return _fail(f"cannot read env file {path}: {exc}", codes.USAGE)
+    keys = envkeys.parse_env_keys(text)
+    if args.match:
+        try:
+            pattern = re.compile(args.match, re.IGNORECASE)
+        except re.error as exc:
+            return _fail(f"invalid --match regex: {exc}", codes.USAGE)
+        keys = [k for k in keys if pattern.search(k)]
+    if args.json:
+        print(json.dumps({"keys": keys, "count": len(keys)}, sort_keys=True))
+    else:
+        for key in keys:
+            print(key)
+    return codes.OK
 
 
 def cmd_classify(args):
@@ -511,6 +563,20 @@ def build_parser():
     p.add_argument("--advisor", help="advisor family, overriding the seat routing")
     p.add_argument("--cwd", help="directory the advisor may read (default: current directory)")
     p.set_defaults(func=cmd_consult)
+
+    p = sub.add_parser("gitscan", help="scan staged blobs or file paths for secrets without printing secret text")
+    scan_mode = p.add_mutually_exclusive_group()
+    scan_mode.add_argument("--staged", action="store_true", help="scan staged blobs in the git repository (default)")
+    scan_mode.add_argument("--paths", nargs="+", metavar="PATH", help="scan explicit file paths instead of staged blobs")
+    p.add_argument("--cwd", metavar="DIR", help="git repository or worktree to scan (default: current directory)")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON summary")
+    p.set_defaults(func=cmd_gitscan)
+
+    p = sub.add_parser("envkeys", help="list environment variable key names from a dotenv file without reading values")
+    p.add_argument("file", metavar="PATH", help="dotenv file to inspect")
+    p.add_argument("--match", metavar="REGEX", help="case-insensitive regex applied to key names only")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON list")
+    p.set_defaults(func=cmd_envkeys)
 
     p = sub.add_parser("classify", help="print the lane of a shell command")
     p.add_argument("command", nargs=argparse.REMAINDER, help="-- <command...>")
