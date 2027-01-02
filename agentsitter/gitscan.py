@@ -462,9 +462,10 @@ def scan_paths(paths):
         except OSError as exc:
             raise ScanError(f"cannot read {path}: {exc}") from None
         norm = str(path).replace("\\", "/")
+        safe_norm = norm.replace("\r", "\\r").replace("\n", "\\n")
         label = sensitive_name(norm)
         if label:
-            findings.append(f"{label}: {norm}")
+            findings.append(f"{label}: {safe_norm}")
         for hit in content_findings(data):
-            findings.append(f"{hit}: {norm}")
+            findings.append(f"{hit}: {safe_norm}")
     return findings, len(paths)
