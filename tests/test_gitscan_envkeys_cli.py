@@ -135,6 +135,24 @@ class GitscanCliTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertIn("0 findings", out)
 
+    def test_staged_ignores_diff_relative_from_subdirectory(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _init_repo(repo)
+            subprocess.run(["git", "-C", str(repo), "config", "diff.relative", "true"], check=True)
+            sub = repo / "sub"
+            sub.mkdir()
+            (sub / "ok.txt").write_text("clean\n", encoding="utf-8")
+            planted = "ghp_" + "PqRsTuVwXyZaBcDeFgHiJkLmNo5544332211"
+            (repo / "top_secret.txt").write_text(f"token = {planted}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "sub/ok.txt", "top_secret.txt"], check=True)
+
+            code, out, err = _run_cli(["gitscan", "--staged", "--cwd", str(sub)])
+            self.assertEqual(code, 1)
+            self.assertNotIn(planted, out)
+            self.assertNotIn(planted, err)
+            self.assertIn("top_secret.txt", err)
+
     def test_missing_path_exits_two(self):
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "does-not-exist.txt"
@@ -202,6 +220,23 @@ class EnvkeysCliTests(unittest.TestCase):
         self.assertEqual(keys, ["BACKTICK_VAL", "UNQUOTED_PEM", "VALID_KEY"])
         self.assertNotIn(backtick_tail.rstrip("="), keys)
         self.assertNotIn(pem_tail.rstrip("="), keys)
+
+    def test_ignores_short_and_single_case_continuation_tails_and_unbalanced_brace(self):
+        # Short mixed-case and all-uppercase base64 padding tails after continuation lines
+        # must never be emitted as keys, and an unbalanced `{` must not swallow later keys.
+        content = (
+            "UNQUOTED_BLOB=firstline\n"
+            "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n"
+            "QUJDRA==\n"
+            "aB3dEf9=\n"
+            "\n"
+            "BROKEN_JSON={\n"
+            "AFTER_BROKEN=real_value\n"
+        )
+        keys = envkeys.parse_env_keys(content)
+        self.assertEqual(keys, ["AFTER_BROKEN", "BROKEN_JSON", "UNQUOTED_BLOB"])
+        self.assertNotIn("QUJDRA", keys)
+        self.assertNotIn("aB3dEf9", keys)
 
     def test_missing_file_and_invalid_regex_exit_two(self):
         with tempfile.TemporaryDirectory() as td:

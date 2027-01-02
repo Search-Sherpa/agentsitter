@@ -405,7 +405,7 @@ def scan_staged(git):
     cannot list or read staged blobs.
     """
     raw = git.run(
-        ["diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--diff-filter=ACMRT"]
+        ["-c", "diff.relative=false", "diff", "--cached", "--raw", "--no-abbrev", "-z", "--no-renames", "--diff-filter=ACMRT"]
     ).stdout
     parts = raw.split(b"\0")
     entries = []
@@ -432,19 +432,20 @@ def scan_staged(git):
     by_blob = {}
     for rel, blob in entries:
         git.check_time()
+        safe_rel = rel.replace("\r", "\\r").replace("\n", "\\n")
         label = sensitive_name(rel)
         if label:
-            findings.append(f"{label}: {rel}")
-        by_blob.setdefault(blob, []).append(rel)
+            findings.append(f"{label}: {safe_rel}")
+        by_blob.setdefault(blob, []).append(safe_rel)
 
     blobs = sorted(by_blob)
     sizes = blob_sizes(git, blobs)
     for blob, data in read_blobs(git, blobs, sizes):
         git.check_time()
         hits = content_findings(data)
-        for rel in by_blob[blob]:
+        for safe_rel in by_blob[blob]:
             for hit in hits:
-                findings.append(f"{hit}: {rel}")
+                findings.append(f"{hit}: {safe_rel}")
     return findings, len(entries)
 
 
